@@ -1,0 +1,9 @@
+{
+  "nas_root": "\\\\NAS\\signage",
+  "channel": "default",
+  "sync_interval_min": 5,
+  "screen_index": 0,
+  "background_color": "#000000",
+  "allow_exit_key": true,
+  "keep_display_on": true
+}

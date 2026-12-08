@@ -1,0 +1,59 @@
+# テスト → Windows 用 exe のビルド → ビルドした exe の動作確認 → 成果物のアップロード
+name: test-and-build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install Qt runtime libs and LibreOffice (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libreoffice-impress
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r admin/requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -v tests
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r admin/requirements.txt -r requirements-dev.txt pyinstaller
+      - name: Build exe
+        run: python build/build_release.py
+      - name: Smoke test the built exe (no Python environment)
+        run: python tests/smoke_exe.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SignageAdmin
+          path: build/release/SignageAdmin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SignageDisplay
+          path: build/release/SignageDisplay

@@ -1,0 +1,9 @@
+{
+  "nas_root": "\\\\NAS\\signage",
+  "cache_dir": "C:\\SignageAdmin\\build_cache",
+  "pptx_converter": "auto",
+  "min_file_age_sec": 30,
+  "browser_channel": "msedge",
+  "pbi_profile_dir": "C:\\SignageAdmin\\pbi_profile",
+  "pbi_wait_sec": 15
+}

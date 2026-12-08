@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+build/.venv/
+build/dist/
+build/work/
+build/spec/
+build/release/
+admin/logs/
+admin/build_cache/
+admin/pbi_profile/
+display/app/
+display/app_new/
+display/app_old/
+display/cache/
+.pytest_cache/

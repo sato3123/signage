@@ -1,0 +1,27 @@
+{
+  "channels": [
+    {
+      "id": "lobby",
+      "name": "受付ロビー",
+      "width": 1920,
+      "height": 1080,
+      "interval_sec": 10,
+      "sources": [
+        {"type": "folder", "path": "\\\\NAS\\share\\お知らせ"},
+        {"type": "folder", "path": "\\\\NAS\\share\\イベント", "interval_sec": 15},
+        {"type": "powerbi", "name": "売上サマリー", "url": "https://app.powerbi.com/reportEmbed?reportId=xxxxxxxx&autoAuth=true&ctid=yyyyyyyy&pageName=ReportSection", "interval_sec": 20}
+      ]
+    },
+    {
+      "id": "factory",
+      "name": "工場（縦型モニター）",
+      "width": 1080,
+      "height": 1920,
+      "interval_sec": 8,
+      "sources": [
+        {"type": "folder", "path": "\\\\NAS\\share\\安全衛生"},
+        {"type": "powerbi", "name": "生産実績", "url": "https://app.powerbi.com/reportEmbed?reportId=zzzzzzzz&autoAuth=true&ctid=yyyyyyyy"}
+      ]
+    }
+  ]
+}
