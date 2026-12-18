@@ -35,7 +35,7 @@ EXIT_UPDATE = 3   # launcher に「更新して再起動して」と伝える終
 DEFAULTS = {
     "nas_root": r"\\NAS\signage",
     "channel": "default",
-    "sync_interval_min": 5,
+    "sync_interval_sec": 30,      # NAS の更新を確認する間隔（秒）
     "screen_index": 0,
     "background_color": "#000000",
     "allow_exit_key": True,
@@ -89,7 +89,11 @@ class Syncer:
                 self.sync_once()
             except Exception:
                 log.exception("同期エラー")
-            time.sleep(max(0.5, float(self.cfg["sync_interval_min"])) * 60)
+            time.sleep(self.interval())
+
+    def interval(self) -> float:
+        # 旧版の sync_interval_min（既定5分）は使わず、秒指定（既定30秒）で確認する
+        return max(10.0, float(self.cfg["sync_interval_sec"]))
 
     def channel(self, online: bool) -> str:
         """NAS の displays.json で自分のPC名に割り当てられたチャンネル。無ければ display.json の値"""
@@ -185,18 +189,46 @@ class SignageWindow(QWidget):
         self.timer.timeout.connect(self.next_slide)
 
     def mark_updated(self):
-        self.reload_pending = True
-        if not self.slides:
+        """新しい内容が届いたらすぐ反映する"""
+        action = self._reload()
+        if action == "redraw":        # 表示中のページの中身が更新された → その場で描き替え
+            if not self._draw(self.index):
+                self.next_slide()
+        elif action == "next":        # 表示中のページが消えた／初めての表示 → すぐ次へ
             self.next_slide()
 
     def _reload(self):
+        """manifest を読み直す。戻り値: "none" / "redraw" / "next" """
         self.reload_pending = False
         m = load_json(CACHE / "manifest.json", {})
         new = [s for s in m.get("slides", []) if (CACHE / "images" / s["file"]).exists()]
-        cur = self.slides[self.index]["file"] if 0 <= self.index < len(self.slides) else None
-        files = [s["file"] for s in new]
+        old, old_index = self.slides, self.index
+        cur = old[old_index] if 0 <= old_index < len(old) else None
         self.slides = new
-        self.index = files.index(cur) if cur in files else -1
+        if cur is None or not new:
+            self.index = -1
+            return "next"
+        files = [s["file"] for s in new]
+        if cur["file"] in files:
+            self.index = files.index(cur["file"])
+            return "none"
+        labels = [s.get("label") for s in new]
+        if cur.get("label") and cur["label"] in labels:
+            self.index = labels.index(cur["label"])
+            return "redraw"
+        self.index = min(old_index, len(new)) - 1   # 消えたページの位置から続ける
+        return "next"
+
+    def _draw(self, i) -> bool:
+        s = self.slides[i]
+        pix = QPixmap(str(CACHE / "images" / s["file"]))
+        if pix.isNull():
+            return False
+        dpr = self.devicePixelRatioF()
+        scaled = pix.scaled(self.size() * dpr, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        scaled.setDevicePixelRatio(dpr)
+        self.label.setPixmap(scaled)
+        return True
 
     def next_slide(self, step=1):
         if self.reload_pending:
@@ -208,14 +240,8 @@ class SignageWindow(QWidget):
             return
         for _ in range(len(self.slides)):
             self.index = (self.index + step) % len(self.slides)
-            s = self.slides[self.index]
-            pix = QPixmap(str(CACHE / "images" / s["file"]))
-            if not pix.isNull():
-                dpr = self.devicePixelRatioF()
-                scaled = pix.scaled(self.size() * dpr, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                scaled.setDevicePixelRatio(dpr)
-                self.label.setPixmap(scaled)
-                self.timer.start(int(float(s.get("duration", 10)) * 1000))
+            if self._draw(self.index):
+                self.timer.start(int(float(self.slides[self.index].get("duration", 10)) * 1000))
                 return
             self.reload_pending = True
         self.timer.start(10_000)

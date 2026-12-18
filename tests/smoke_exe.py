@@ -8,6 +8,7 @@
 2. SignageAdmin --publish-player  : プレーヤー（exe）を NAS に配信できるか
 3. SignageLauncher                : NAS からプレーヤーを取り込み、起動・同期できるか
 4. 新しいプレーヤーを配信          : 表示側が自動で更新・再起動するか
+5. SignageAdmin --watch           : ソースにファイルを足すと、表示側まで自動で反映されるか
 """
 import json
 import os
@@ -66,12 +67,13 @@ def main():
     make_pdf(src / "2_a.pdf", 1)
     make_png(src / "sub" / "z.png")
 
-    json.dump({"nas_root": str(nas), "cache_dir": str(work / "cache"), "min_file_age_sec": 0},
+    json.dump({"nas_root": str(nas), "cache_dir": str(work / "cache"), "min_file_age_sec": 0,
+               "watch_interval_sec": 5},
               open(admin / "settings.json", "w", encoding="utf-8"))
     json.dump({"channels": [{"id": "lobby", "width": 1280, "height": 720, "interval_sec": 5,
                              "sources": [{"type": "folder", "path": str(src)}]}]},
               open(admin / "channels.json", "w", encoding="utf-8"))
-    json.dump({"nas_root": str(nas), "channel": "lobby", "sync_interval_min": 0.5},
+    json.dump({"nas_root": str(nas), "channel": "lobby", "sync_interval_sec": 10},
               open(display / "display.json", "w", encoding="utf-8"))
     env = clean_env()
     admin_exe = str(admin / f"SignageAdmin{EXE}")
@@ -112,6 +114,17 @@ def main():
         ok = wait_for(plog, f"起動 version={v2}", 180)
         print((display / "cache" / "launcher.log").read_text(encoding="utf-8"))
         assert ok, "auto update did not happen"
+
+        print("5) SignageAdmin --watch -> add a file -> display updates", flush=True)
+        watcher = subprocess.Popen([admin_exe, "--watch"], env=env, **kw)
+        try:
+            time.sleep(10)
+            make_pdf(src / "3_new.pdf", 1, "NEW")
+            ok = wait_for(plog, "更新: チャンネル lobby / 5 枚", 120)
+            print((admin / "logs" / "build.log").read_text(encoding="utf-8")[-1500:])
+            assert ok, "watcher change was not reflected on the display"
+        finally:
+            kill_tree(watcher)
     finally:
         kill_tree(proc)
     print("SMOKE TEST PASSED")

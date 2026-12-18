@@ -6,11 +6,13 @@ GUI:   SignageAdmin.exe            （開発時: pythonw manager.py）
 CLI:   SignageAdmin.exe --build [チャンネルID ...]   生成・公開（タスクスケジューラ用）
        SignageAdmin.exe --publish-player             表示PCへプレーヤーを配信
        SignageAdmin.exe --pbi-login                  Power BI にサインイン
+       SignageAdmin.exe --watch                      常駐してソースの変更を監視・自動公開
 """
 import argparse
 import copy
 import logging
 import re
+import time
 import sys
 from pathlib import Path
 
@@ -26,7 +28,11 @@ def cli(argv):
     ap.add_argument("--build", nargs="*", metavar="CHANNEL_ID")
     ap.add_argument("--publish-player", action="store_true")
     ap.add_argument("--pbi-login", action="store_true")
+    ap.add_argument("--watch", action="store_true")
     a = ap.parse_args(argv)
+    if a.watch:
+        builder.watch()
+        return 0
     if a.pbi_login:
         builder.PowerBICapture.interactive_login(builder.load_settings())
         return 0
@@ -46,7 +52,7 @@ def cli(argv):
 # GUI
 # ==========================================================================
 def gui():
-    from PySide6.QtCore import QObject, Qt, QThread, Signal
+    from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
         QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
@@ -85,6 +91,46 @@ def gui():
                 self.ok = self.fn() is not False
             except Exception as e:
                 builder.log.error("エラー: %s", e)
+
+    # ---------------------------------------------------------- 自動作成フォルダの編集
+    class AutoRootDialog(QDialog):
+        def __init__(self, parent, root):
+            super().__init__(parent)
+            self.root = copy.deepcopy(root)
+            self.setWindowTitle("自動作成フォルダの設定")
+            self.resize(640, 0)
+            form = QFormLayout(self)
+            self.path = QLineEdit(root.get("path", ""))
+            b = QPushButton("参照…")
+            b.clicked.connect(self._browse)
+            self.w = QSpinBox(minimum=320, maximum=7680)
+            self.w.setValue(int(root.get("width", 1920)))
+            self.h = QSpinBox(minimum=240, maximum=4320)
+            self.h.setValue(int(root.get("height", 1080)))
+            self.sec = QDoubleSpinBox(minimum=1, maximum=3600, decimals=1, suffix=" 秒")
+            self.sec.setValue(float(root.get("interval_sec", 10)))
+            self.prefix = QLineEdit(root.get("prefix", ""))
+            self.prefix.setPlaceholderText("（任意）チャンネルIDの先頭に付ける文字。例: 本社_")
+            form.addRow("親フォルダ", hbox(self.path, b))
+            form.addRow("解像度", hbox(self.w, QLabel("×"), self.h, None))
+            form.addRow("1枚の表示秒数", self.sec)
+            form.addRow("ID の接頭辞", self.prefix)
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(self.accept)
+            bb.rejected.connect(self.reject)
+            form.addRow(bb)
+
+        def _browse(self):
+            d = QFileDialog.getExistingDirectory(self, "親フォルダを選択", self.path.text())
+            if d:
+                self.path.setText(str(Path(d)))
+
+        def result_root(self):
+            self.root.update(path=self.path.text().strip(), width=self.w.value(), height=self.h.value(),
+                             interval_sec=self.sec.value(), prefix=self.prefix.text().strip())
+            if not self.root["prefix"]:
+                del self.root["prefix"]
+            return self.root
 
     # ---------------------------------------------------------- ソース編集
     class SourceDialog(QDialog):
@@ -153,7 +199,8 @@ def gui():
             builder.log.addHandler(QtLogHandler(self.bridge))
 
             tabs = QTabWidget()
-            tabs.addTab(self._channels_tab(), "サイネージ（チャンネル）")
+            tabs.addTab(self._auto_tab(), "フォルダから自動作成")
+            tabs.addTab(self._channels_tab(), "サイネージ（個別に作成）")
             tabs.addTab(self._displays_tab(), "表示PCの割り当て")
             tabs.addTab(self._settings_tab(), "設定")
 
@@ -176,13 +223,103 @@ def gui():
             bottom = QWidget()
             bl = QVBoxLayout(bottom)
             bl.setContentsMargins(0, 0, 0, 0)
-            bl.addLayout(hbox(*self.task_buttons, None))
+            self.watch_label = QLabel()
+            bl.addLayout(hbox(*self.task_buttons, None, self.watch_label))
             bl.addWidget(self.log)
             split.addWidget(bottom)
             split.setSizes([520, 240])
             self.setCentralWidget(split)
 
             self._reload_channel_list()
+            self._reload_auto_roots()
+            self._update_watch_status()
+            self.watch_timer = QTimer(self)
+            self.watch_timer.timeout.connect(self._update_watch_status)
+            self.watch_timer.start(10_000)
+
+        def _update_watch_status(self):
+            running, t = builder.watch_status()
+            if running:
+                self.watch_label.setText(f"● 自動更新：動作中（最終確認 {time.strftime('%H:%M:%S', time.localtime(t))}）")
+                self.watch_label.setStyleSheet("color: green;")
+            else:
+                self.watch_label.setText("● 自動更新：停止中（install.bat でタスクを登録してください）")
+                self.watch_label.setStyleSheet("color: #c00;")
+
+        # ---------------- 自動作成
+        def _auto_tab(self):
+            w = QWidget()
+            lay = QVBoxLayout(w)
+            lay.addWidget(QLabel(
+                "親フォルダを登録すると、その中のサブフォルダが1つずつ別のサイネージ（チャンネル）になります。\n"
+                "例: \\\\NAS\\share\\サイネージ\\受付\\、\\工場\\、\\食堂\\ → 「受付」「工場」「食堂」の3チャンネル\n"
+                "フォルダを追加・削除すると自動でチャンネルが増減し、ファイルを更新すると30秒ほどで表示PCの画面も更新されます。\n"
+                "（_ や . で始まるサブフォルダは対象外です）"))
+            self.root_list = QListWidget()
+            self.root_list.itemDoubleClicked.connect(lambda *_: self._edit_root())
+            lay.addWidget(QLabel("登録している親フォルダ"))
+            lay.addWidget(self.root_list, 1)
+            btns = []
+            for text, fn in (("追加", self._add_root), ("編集", self._edit_root), ("削除", self._del_root),
+                             ("チャンネル一覧を更新", self._refresh_auto_preview)):
+                b = QPushButton(text)
+                b.clicked.connect(fn)
+                btns.append(b)
+            lay.addLayout(hbox(*btns, None))
+            lay.addWidget(QLabel("作成されるチャンネル（チャンネルID ← フォルダ）"))
+            self.auto_preview = QListWidget()
+            lay.addWidget(self.auto_preview, 2)
+            return w
+
+        def roots(self):
+            return self.data.setdefault("auto_roots", [])
+
+        def _reload_auto_roots(self, select=None):
+            self.root_list.clear()
+            for r in self.roots():
+                self.root_list.addItem(f"📁 {r['path']}   {r.get('width', 1920)}×{r.get('height', 1080)}  "
+                                       f"{float(r.get('interval_sec', 10)):g}秒"
+                                       + (f"  接頭辞「{r['prefix']}」" if r.get("prefix") else ""))
+            if select is not None:
+                self.root_list.setCurrentRow(select)
+            self._refresh_auto_preview()
+
+        def _refresh_auto_preview(self):
+            self.auto_preview.clear()
+            if not self.roots():
+                return
+            chans = [c for c in builder.all_channels({"channels": self.channels(), "auto_roots": self.roots()})
+                     if c.get("auto")]
+            for c in chans:
+                self.auto_preview.addItem(f"{c['id']}  ←  {c['sources'][0]['path']}")
+            if not chans:
+                self.auto_preview.addItem("（サブフォルダが見つかりません。フォルダにアクセスできるか確認してください）")
+
+        def _add_root(self):
+            d = QFileDialog.getExistingDirectory(self, "親フォルダを選択")
+            if d:
+                dlg = AutoRootDialog(self, {"path": str(Path(d)), "width": 1920, "height": 1080, "interval_sec": 10})
+                if dlg.exec():
+                    self.roots().append(dlg.result_root())
+                    self.save()
+                    self._reload_auto_roots(len(self.roots()) - 1)
+
+        def _edit_root(self):
+            r = self.root_list.currentRow()
+            if r >= 0:
+                dlg = AutoRootDialog(self, self.roots()[r])
+                if dlg.exec():
+                    self.roots()[r] = dlg.result_root()
+                    self.save()
+                    self._reload_auto_roots(r)
+
+        def _del_root(self):
+            r = self.root_list.currentRow()
+            if r >= 0 and QMessageBox.question(self, "削除", "この親フォルダの登録を削除しますか？\n"
+                                                "（フォルダやファイル自体は消えません）") == QMessageBox.Yes:
+                del self.roots()[r]
+                self.save()
+                self._reload_auto_roots()
 
         # ---------------- チャンネル
         def _channels_tab(self):
@@ -397,7 +534,11 @@ def gui():
             self.tbl.insertRow(r)
             self.tbl.setItem(r, 0, QTableWidgetItem(host))
             cb = QComboBox()
-            ids = [c["id"] for c in self.channels()]
+            cb.setEditable(True)
+            try:
+                ids = [c["id"] for c in builder.all_channels(self.data)]
+            except Exception:
+                ids = [c["id"] for c in self.channels()]
             cb.addItems(ids + ([ch] if ch and ch not in ids else []))
             cb.setCurrentText(ch)
             self.tbl.setCellWidget(r, 1, cb)
@@ -418,7 +559,7 @@ def gui():
             for r in range(self.tbl.rowCount()):
                 host = (self.tbl.item(r, 0).text() if self.tbl.item(r, 0) else "").strip()
                 if host:
-                    m[host] = self.tbl.cellWidget(r, 1).currentText()
+                    m[host] = self.tbl.cellWidget(r, 1).currentText().strip()
             try:
                 builder.save_displays(m)
                 self.append_log(f"表示PCの割り当てを保存しました（{len(m)} 台）")
@@ -442,12 +583,18 @@ def gui():
             self.s_wait.setValue(int(s["pbi_wait_sec"]))
             self.s_age = QSpinBox(minimum=0, maximum=3600, suffix=" 秒")
             self.s_age.setValue(int(s["min_file_age_sec"]))
+            self.s_watch = QSpinBox(minimum=5, maximum=3600, suffix=" 秒")
+            self.s_watch.setValue(int(s["watch_interval_sec"]))
+            self.s_full = QSpinBox(minimum=1, maximum=1440, suffix=" 分")
+            self.s_full.setValue(int(s["full_refresh_min"]))
             form.addRow("NAS 公開先", self.s_nas)
             form.addRow("変換キャッシュ", self.s_cache)
             form.addRow("PPTX 変換方法", self.s_conv)
             form.addRow("Power BI 用ブラウザ", self.s_browser)
             form.addRow("Power BI 描画待ち", self.s_wait)
             form.addRow("更新直後のファイルを待つ", self.s_age)
+            form.addRow("ソースの変更を確認する間隔", self.s_watch)
+            form.addRow("全体（Power BI 含む）を作り直す間隔", self.s_full)
             b = QPushButton("設定を保存")
             b.clicked.connect(self._save_settings)
             form.addRow(hbox(b, None))
@@ -457,7 +604,8 @@ def gui():
             s = load_json(SETTINGS_PATH, {})
             s.update(nas_root=self.s_nas.text().strip(), cache_dir=self.s_cache.text().strip(),
                      pptx_converter=self.s_conv.currentText(), browser_channel=self.s_browser.currentText(),
-                     pbi_wait_sec=self.s_wait.value(), min_file_age_sec=self.s_age.value())
+                     pbi_wait_sec=self.s_wait.value(), min_file_age_sec=self.s_age.value(),
+                     watch_interval_sec=self.s_watch.value(), full_refresh_min=self.s_full.value())
             save_json(SETTINGS_PATH, s)
             self.append_log("設定を保存しました")
 

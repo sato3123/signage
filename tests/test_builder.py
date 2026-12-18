@@ -19,6 +19,12 @@ def set_channels(b, channels):
     b.save_json(b.CHANNELS_PATH, {"channels": channels})
 
 
+def test_path_sort_key(b):
+    names = ["a10.pdf", "a.pdf", "a2.pdf", "sub/1.pdf", "b.pdf", "sub.pdf", "10.pdf", "2/x.pdf"]
+    got = sorted(names, key=lambda n: b.path_sort_key(Path(n)))
+    assert got == ["2/x.pdf", "10.pdf", "a.pdf", "a2.pdf", "a10.pdf", "b.pdf", "sub/1.pdf", "sub.pdf"]
+
+
 def test_natural_key_order(b):
     names = ["10_b.pdf", "2_a.pdf", "1_x.pdf", "B.pdf", "a.pdf"]
     assert sorted(names, key=b.natural_key) == ["1_x.pdf", "2_a.pdf", "10_b.pdf", "a.pdf", "B.pdf"]
@@ -193,3 +199,99 @@ def test_build_lock_prevents_parallel_runs(b, tmp_path):
             with b.BuildLock(lock):
                 pass
     assert not lock.exists()
+
+
+# ---------------------------------------------------------------- 自動作成・変更検知
+def test_auto_roots_make_one_channel_per_subfolder(b, tmp_path):
+    root = tmp_path / "サイネージ"
+    make_pdf(root / "受付" / "a.pdf", 1)
+    make_pdf(root / "工場" / "sub" / "b.pdf", 2)
+    make_pdf(root / "_下書き" / "x.pdf", 1)          # _ で始まるフォルダは対象外
+    make_pdf(root / "直下のファイル.pdf", 1)          # 親フォルダ直下のファイルは対象外
+    b.save_json(b.CHANNELS_PATH, {
+        "channels": [{"id": "manual", "sources": []}],
+        "auto_roots": [{"path": str(root), "width": 1080, "height": 1920, "interval_sec": 6}]})
+    chans = b.all_channels()
+    assert [c["id"] for c in chans] == ["manual", "受付", "工場"]
+    assert chans[1]["width"] == 1080 and chans[1]["interval_sec"] == 6 and chans[1]["auto"]
+    assert b.build() is True
+    assert [s["label"] for s in manifest(b, "受付")["slides"]] == ["受付/a.pdf p1"]
+    assert [s["label"] for s in manifest(b, "工場")["slides"]] == ["工場/sub/b.pdf p1", "工場/sub/b.pdf p2"]
+
+
+def test_auto_root_unreachable_is_skipped(b, tmp_path):
+    b.save_json(b.CHANNELS_PATH, {"auto_roots": [{"path": str(tmp_path / "nope")}]})
+    assert b.all_channels() == []
+
+
+def test_safe_channel_id(b):
+    assert b.safe_channel_id('a<b>:c?') == "a_b__c_"
+    assert b.safe_channel_id("食堂 ") == "食堂"
+
+
+def test_watcher_rebuilds_only_changed_channel(b, tmp_path):
+    root = tmp_path / "root"
+    make_pdf(root / "A" / "a.pdf", 1, "A")
+    make_pdf(root / "B" / "b.pdf", 1, "B")
+    b.save_json(b.CHANNELS_PATH, {"auto_roots": [{"path": str(root)}]})
+    w = b.Watcher()
+    assert sorted(w.poll()) == ["A", "B"]            # 初回は全部
+    assert w.poll() == []                            # 変更なし
+    sig_b = manifest(b, "B")["signature"]
+
+    make_pdf(root / "A" / "a2.pdf", 1, "A2")         # A にファイル追加
+    assert w.poll() == ["A"]
+    assert [s["label"] for s in manifest(b, "A")["slides"]] == ["A/a.pdf p1", "A/a2.pdf p1"]
+    assert manifest(b, "B")["signature"] == sig_b
+
+    make_pdf(root / "A" / "a.pdf", 2, "A-new")       # 上書き更新
+    os.utime(root / "A" / "a.pdf", (time.time() - 2, time.time() - 2))
+    assert w.poll() == ["A"]
+    assert len(manifest(b, "A")["slides"]) == 3
+
+    (root / "B" / "b.pdf").unlink()                  # 削除
+    assert w.poll() == ["B"]
+    assert manifest(b, "B")["slides"] == []
+
+    make_pdf(root / "C" / "c.pdf", 1)                # フォルダ追加 → 新チャンネル
+    assert w.poll() == ["C"]
+    assert manifest(b, "C")["slides"][0]["label"] == "C/c.pdf p1"
+
+
+def test_watcher_waits_until_file_is_settled(b, tmp_path):
+    root = tmp_path / "root"
+    make_pdf(root / "A" / "a.pdf", 1)
+    old = time.time() - 600
+    os.utime(root / "A" / "a.pdf", (old, old))
+    b.save_json(b.CHANNELS_PATH, {"auto_roots": [{"path": str(root)}]})
+    s = json.loads(b.SETTINGS_PATH.read_text(encoding="utf-8"))
+    s["min_file_age_sec"] = 60
+    b.save_json(b.SETTINGS_PATH, s)
+    w = b.Watcher()
+    assert w.poll() == ["A"]
+    make_pdf(root / "A" / "new.pdf", 1)              # たった今コピー中のファイル
+    assert w.poll() == []                            # まだ作り直さない
+    os.utime(root / "A" / "new.pdf", (old, old))     # 時間が経って書き込みが終わった
+    assert w.poll() == ["A"]                         # 落ち着いたら作り直す
+    assert len(manifest(b, "A")["slides"]) == 2
+
+
+def test_watcher_full_refresh_and_config_change(b, tmp_path):
+    root = tmp_path / "root"
+    make_pdf(root / "A" / "a.pdf", 1)
+    b.save_json(b.CHANNELS_PATH, {"auto_roots": [{"path": str(root), "interval_sec": 10}]})
+    w = b.Watcher()
+    t = time.time()
+    w.poll(now=t)
+    assert w.poll(now=t + 60) == []
+    assert w.poll(now=t + 31 * 60) == ["A"]          # 30分ごとの全体更新
+    b.save_json(b.CHANNELS_PATH, {"auto_roots": [{"path": str(root), "interval_sec": 4}]})
+    assert w.poll(now=t + 32 * 60) == ["A"]          # 設定の変更も反映
+    assert manifest(b, "A")["slides"][0]["duration"] == 4
+
+
+def test_watcher_heartbeat(b):
+    b.save_json(b.CHANNELS_PATH, {"channels": []})
+    assert b.watch_status()[0] is False
+    b.Watcher().poll()
+    assert b.watch_status()[0] is True

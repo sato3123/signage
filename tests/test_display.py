@@ -165,3 +165,34 @@ def test_launcher_runs_cached_player_when_nas_offline(display_root):
     shutil.rmtree(nas)
     run_launcher(root)
     assert (root / "cache" / "ran.txt").read_text().split() == ["v1", "v1"]
+
+
+def test_player_redraws_immediately_when_current_page_updated(player_mod, published, b, tmp_path):
+    """表示中のファイルが更新されたら、次の切り替えを待たずにその場で描き替える"""
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    cfg = cfg_for(player_mod, published)
+    s = player_mod.Syncer(cfg, lambda: None, lambda: None)
+    s.sync_once()
+    w = player_mod.SignageWindow(cfg)
+    w.resize(640, 360)
+    w.next_slide()
+    w.next_slide()                                     # a.pdf p2 を表示中
+    assert w.slides[w.index]["label"] == "s1/a.pdf p2"
+    before = w.label.pixmap().toImage()
+
+    make_pdf(tmp_path / "s1" / "a.pdf", 2, "CHANGED")   # 中身を差し替え
+    os.utime(tmp_path / "s1" / "a.pdf", (time.time() - 2, time.time() - 2))
+    b.build()
+    s.sync_once()
+    w.mark_updated()
+    assert w.slides[w.index]["label"] == "s1/a.pdf p2"   # 同じページのまま
+    assert w.label.pixmap().toImage() != before          # 絵は新しい
+
+    (tmp_path / "s1" / "a.pdf").unlink()                 # 表示中のファイルが削除された
+    b.build()
+    s.sync_once()
+    w.mark_updated()
+    assert w.slides[w.index]["label"] == "s1/b.pdf p1"   # すぐ次のページへ
+    w.close()
+    app.processEvents()

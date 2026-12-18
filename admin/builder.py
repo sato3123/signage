@@ -41,6 +41,8 @@ DEFAULT_SETTINGS = {
     "browser_channel": "msedge",
     "pbi_profile_dir": str(HERE / "pbi_profile"),
     "pbi_wait_sec": 15,
+    "watch_interval_sec": 30,     # ソースフォルダの変更を確認する間隔
+    "full_refresh_min": 30,       # 全チャンネル（Power BI を含む）を作り直す間隔
 }
 
 PPT_EXTS = {".pptx", ".ppt", ".pptm", ".ppsx", ".pps"}
@@ -103,6 +105,45 @@ def load_channels():
 
 def natural_key(text: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+def path_sort_key(rel: Path):
+    """フォルダ→ファイル名（拡張子を除く）の自然順。a.pdf < a2.pdf < a10.pdf"""
+    return tuple(natural_key(part) for part in rel.parent.parts) + (natural_key(rel.stem), [rel.suffix.lower()])
+
+
+INVALID_ID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_channel_id(name: str) -> str:
+    return INVALID_ID_CHARS.sub("_", name).strip().rstrip(". ") or "_"
+
+
+def all_channels(data=None):
+    """手動で作ったチャンネル ＋ 自動作成フォルダのサブフォルダ（1フォルダ＝1チャンネル）"""
+    data = load_channels() if data is None else data
+    chans = [dict(c) for c in data.get("channels", [])]
+    ids = {c["id"] for c in chans}
+    for root in data.get("auto_roots", []):
+        rp = Path(root["path"])
+        try:
+            subs = sorted((d for d in rp.iterdir()
+                           if d.is_dir() and not d.name.startswith((".", "_", "~$"))),
+                          key=lambda d: natural_key(d.name))
+        except OSError as e:
+            log.warning("自動作成フォルダにアクセスできません（前回の内容を表示継続）: %s (%s)", rp, e)
+            continue
+        for d in subs:
+            cid = safe_channel_id(root.get("prefix", "") + d.name)
+            if cid in ids:
+                log.warning("チャンネルID「%s」が重複するため、%s は使いません", cid, d)
+                continue
+            ids.add(cid)
+            chans.append({"id": cid, "name": d.name, "auto": True,
+                          "width": int(root.get("width", 1920)), "height": int(root.get("height", 1080)),
+                          "interval_sec": float(root.get("interval_sec", 10)),
+                          "sources": [{"type": "folder", "path": str(d)}]})
+    return chans
 
 
 def copy_atomic(src: Path, dst: Path):
@@ -354,23 +395,27 @@ class PowerBICapture:
 # --------------------------------------------------------------------------
 # 生成・公開
 # --------------------------------------------------------------------------
-def list_folder_files(folder: Path, min_age: float):
-    files, now = [], time.time()
+def iter_source_files(folder: Path):
+    """対象ファイルを列挙（サブフォルダも含む。_ . で始まるフォルダ、Office 一時ファイル等は除外）"""
     for root, dirs, names in os.walk(folder):
         dirs[:] = [d for d in dirs if not d.startswith((".", "~$", "_"))]
         for n in names:
-            p = Path(root) / n
-            if (p.suffix.lower() not in ALL_EXTS or n.startswith(("~$", "."))
-                    or n.lower() in IGNORE_NAMES):
+            if (Path(n).suffix.lower() in ALL_EXTS and not n.startswith(("~$", "."))
+                    and n.lower() not in IGNORE_NAMES):
+                yield Path(root) / n
+
+
+def list_folder_files(folder: Path, min_age: float):
+    files, now = [], time.time()
+    for p in iter_source_files(folder):
+        try:
+            if now - p.stat().st_mtime < min_age:
+                log.info("  更新直後のため次回に回します: %s", p)
                 continue
-            try:
-                if now - p.stat().st_mtime < min_age:
-                    log.info("  更新直後のため次回に回します: %s", p)
-                    continue
-            except OSError:
-                continue
-            files.append(p)
-    files.sort(key=lambda p: natural_key(p.relative_to(folder).as_posix()))
+        except OSError:
+            continue
+        files.append(p)
+    files.sort(key=lambda p: path_sort_key(p.relative_to(folder)))
     return files
 
 
@@ -446,7 +491,7 @@ def publish_channel(nas_root: Path, ch, slides):
 def build(channel_ids=None):
     setup_logging()
     settings = load_settings()
-    channels = load_channels().get("channels", [])
+    channels = all_channels()
     cache_root = Path(settings["cache_dir"])
     ok = True
     with BuildLock(cache_root / "build.lock"):
@@ -477,6 +522,105 @@ def build(channel_ids=None):
             cache.cleanup()
     log.info("完了")
     return ok
+
+
+# --------------------------------------------------------------------------
+# 変更の監視（ソースが更新されたら、そのチャンネルだけすぐ作り直す）
+# --------------------------------------------------------------------------
+def channel_fingerprint(ch):
+    """チャンネルの設定とソースファイル（パス・サイズ・更新日時）から指紋を作る。
+    戻り値: (指紋, いちばん新しいファイルの更新時刻)"""
+    h = hashlib.sha1(json.dumps(ch, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    newest = 0.0
+    for src in ch.get("sources", []):
+        if src.get("type") != "folder" or src.get("enabled", True) is False:
+            continue
+        folder = Path(src["path"])
+        try:
+            if not folder.is_dir():
+                h.update(b"missing|" + str(folder).encode("utf-8"))
+                continue
+            for p in iter_source_files(folder):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                h.update(f"{p}|{st.st_size}|{st.st_mtime_ns}\n".encode("utf-8"))
+                newest = max(newest, st.st_mtime)
+        except OSError:
+            h.update(b"error|" + str(folder).encode("utf-8"))
+    return h.hexdigest(), newest
+
+
+class Watcher:
+    def __init__(self):
+        self.last_fp = {}
+        self.last_full = 0.0
+
+    def poll(self, now=None):
+        """1回分の確認。作り直したチャンネルIDのリストを返す"""
+        now = time.time() if now is None else now
+        settings = load_settings()
+        chans = all_channels()
+        min_age = float(settings["min_file_age_sec"])
+        full_due = now - self.last_full >= float(settings["full_refresh_min"]) * 60
+        self._heartbeat(settings, now)
+
+        todo, fps = [], {}
+        for ch in chans:
+            fp, newest = channel_fingerprint(ch)
+            if not full_due and fp == self.last_fp.get(ch["id"]):
+                continue
+            if now - newest < min_age:
+                continue          # 書き込み途中かもしれないので、落ち着いてから作り直す
+            todo.append(ch["id"])
+            fps[ch["id"]] = fp
+        if not todo:
+            return []
+        if not full_due:
+            log.info("変更を検知: %s", ", ".join(todo))
+        everything = full_due and len(todo) == len(chans)
+        try:
+            build(None if everything else todo)
+        except RuntimeError as e:      # 手動の生成と重なった → 次回に再試行
+            log.info("%s", e)
+            return []
+        self.last_fp.update(fps)
+        if full_due:
+            self.last_full = now
+        return todo
+
+    @staticmethod
+    def _heartbeat(settings, now):
+        try:
+            p = Path(settings["cache_dir"]) / "watch_heartbeat.txt"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(now), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def watch():
+    """常駐して変更を監視する（ログオン時にタスクスケジューラから起動）"""
+    setup_logging()
+    log.info("監視を開始します")
+    w = Watcher()
+    while True:
+        try:
+            w.poll()
+        except Exception:
+            log.exception("監視中にエラー（続行します）")
+        time.sleep(max(5.0, float(load_settings()["watch_interval_sec"])))
+
+
+def watch_status():
+    """GUI 用：(動作中か, 最終確認時刻)"""
+    s = load_settings()
+    try:
+        t = float((Path(s["cache_dir"]) / "watch_heartbeat.txt").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    return time.time() - t < max(5.0, float(s["watch_interval_sec"])) * 3 + 600, t
 
 
 def publish_player():

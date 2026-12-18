@@ -5,5 +5,7 @@
   "min_file_age_sec": 30,
   "browser_channel": "msedge",
   "pbi_profile_dir": "C:\\SignageAdmin\\pbi_profile",
-  "pbi_wait_sec": 15
+  "pbi_wait_sec": 15,
+  "watch_interval_sec": 30,
+  "full_refresh_min": 30
 }
