@@ -561,17 +561,23 @@ class Watcher:
         """1回分の確認。作り直したチャンネルIDのリストを返す"""
         now = time.time() if now is None else now
         settings = load_settings()
+        try:
+            import forguncy                      # 期限が来た Forguncy 取得ジョブを先に実行
+            forguncy.run_due_jobs(now)
+        except Exception:
+            log.exception("Forguncy 取得ジョブでエラー")
         chans = all_channels()
         min_age = float(settings["min_file_age_sec"])
         full_due = now - self.last_full >= float(settings["full_refresh_min"]) * 60
         self._heartbeat(settings, now)
 
+        age_now = max(now, time.time())         # 取得ジョブがたった今書いたファイルも正しく判定する
         todo, fps = [], {}
         for ch in chans:
             fp, newest = channel_fingerprint(ch)
             if not full_due and fp == self.last_fp.get(ch["id"]):
                 continue
-            if now - newest < min_age:
+            if age_now - newest < min_age:
                 continue          # 書き込み途中かもしれないので、落ち着いてから作り直す
             todo.append(ch["id"])
             fps[ch["id"]] = fp

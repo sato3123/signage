@@ -9,6 +9,7 @@
 3. SignageLauncher                : NAS からプレーヤーを取り込み、起動・同期できるか
 4. 新しいプレーヤーを配信          : 表示側が自動で更新・再起動するか
 5. SignageAdmin --watch           : ソースにファイルを足すと、表示側まで自動で反映されるか
+6. SignageAdmin --forguncy-run    : 模擬 Forguncy にログインして PDF を取得し、表示側まで反映されるか
 """
 import json
 import os
@@ -125,6 +126,32 @@ def main():
             assert ok, "watcher change was not reflected on the display"
         finally:
             kill_tree(watcher)
+
+        print("6) SignageAdmin --forguncy-run (mock Forguncy server)", flush=True)
+        sys.path.insert(0, str(REPO / "admin"))
+        import forguncy
+        from test_forguncy import FakeForguncy
+        fake = FakeForguncy(work)
+        try:
+            s = json.load(open(admin / "settings.json", encoding="utf-8"))
+            s["forguncy_connections"] = {"本番": {
+                "user_service_url": fake.base + "/UserService", "grant_type": "password",
+                "client_id": "signage", "client_secret": forguncy.protect("s3cret"), "scope": "app1",
+                "username": "display", "password": forguncy.protect("p@ss")}}
+            json.dump(s, open(admin / "settings.json", "w", encoding="utf-8"), ensure_ascii=False)
+            c = json.load(open(admin / "channels.json", encoding="utf-8"))
+            c["forguncy_jobs"] = [{"name": "日報", "connection": "本番", "app_url": fake.base + "/app1",
+                                   "command": "ExportPdf", "mode": "download",
+                                   "save_folder": str(src / "fg"), "file_name": "99_日報"}]
+            json.dump(c, open(admin / "channels.json", "w", encoding="utf-8"), ensure_ascii=False)
+            r = subprocess.run([admin_exe, "--forguncy-run", "日報"], env=env, timeout=600)
+            print((admin / "logs" / "build.log").read_text(encoding="utf-8")[-1200:])
+            assert r.returncode == 0, f"forguncy-run failed rc={r.returncode}"
+            assert fake.calls and fake.calls[-1][1] == "ExportPdf"
+            ok = wait_for(plog, "更新: チャンネル lobby / 7 枚", 120)
+            assert ok, "Forguncy PDF was not reflected on the display"
+        finally:
+            fake.close()
     finally:
         kill_tree(proc)
     print("SMOKE TEST PASSED")

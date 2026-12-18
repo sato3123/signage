@@ -7,6 +7,7 @@ CLI:   SignageAdmin.exe --build [チャンネルID ...]   生成・公開（タ�
        SignageAdmin.exe --publish-player             表示PCへプレーヤーを配信
        SignageAdmin.exe --pbi-login                  Power BI にサインイン
        SignageAdmin.exe --watch                      常駐してソースの変更を監視・自動公開
+       SignageAdmin.exe --forguncy-run [ジョブ名 ...]  Forguncy 取得ジョブを今すぐ実行
 """
 import argparse
 import copy
@@ -29,10 +30,20 @@ def cli(argv):
     ap.add_argument("--publish-player", action="store_true")
     ap.add_argument("--pbi-login", action="store_true")
     ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--forguncy-run", nargs="*", metavar="JOB_NAME",
+                    help="Forguncy 取得ジョブを今すぐ実行（名前を省略すると全ジョブ）")
     a = ap.parse_args(argv)
     if a.watch:
         builder.watch()
         return 0
+    if a.forguncy_run is not None:
+        import forguncy
+        builder.setup_logging()
+        names = a.forguncy_run or [forguncy.job_key(j) for j in forguncy.load_jobs()]
+        done = forguncy.run_due_jobs(force_names=names)
+        if done:
+            builder.build(None)
+        return 0 if len(done) == len(names) else 1
     if a.pbi_login:
         builder.PowerBICapture.interactive_login(builder.load_settings())
         return 0
@@ -58,7 +69,10 @@ def gui():
         QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
         QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
         QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
-        QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+        QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+        QCheckBox, QRadioButton, QTimeEdit, QGroupBox, QButtonGroup)
+    from PySide6.QtCore import QTime
+    import forguncy
 
     def hbox(*widgets):
         lay = QHBoxLayout()
@@ -184,6 +198,188 @@ def gui():
                          selector=self.selector.text().strip() or None)
             return s
 
+    # ---------------------------------------------------------- Forguncy 接続
+    class ConnectionDialog(QDialog):
+        def __init__(self, parent, name, conf):
+            super().__init__(parent)
+            self.setWindowTitle("Forguncy 接続の設定")
+            self.resize(620, 0)
+            self.conf = copy.deepcopy(conf)
+            form = QFormLayout(self)
+            self.name = QLineEdit(name)
+            self.us = QLineEdit(conf.get("user_service_url", ""))
+            self.us.setPlaceholderText("http://Forguncyサーバー名:22345/UserService")
+            self.grant = QComboBox()
+            self.grant.addItems(["password", "client_credentials"])
+            self.grant.setCurrentText(conf.get("grant_type", "password"))
+            self.cid = QLineEdit(conf.get("client_id", ""))
+            self.secret = QLineEdit(echoMode=QLineEdit.Password)
+            self.secret.setPlaceholderText("（変更しない場合は空欄）" if conf.get("client_secret") else "")
+            self.scope = QLineEdit(conf.get("scope", ""))
+            self.scope.setPlaceholderText("アプリ名（大文字・小文字を区別）。複数はカンマ区切り")
+            self.user = QLineEdit(conf.get("username", ""))
+            self.pw = QLineEdit(echoMode=QLineEdit.Password)
+            self.pw.setPlaceholderText("（変更しない場合は空欄）" if conf.get("password") else "")
+            self.tls = QCheckBox("証明書のエラーを無視する（自己署名証明書の社内サーバー用）")
+            self.tls.setChecked(bool(conf.get("ignore_tls_errors")))
+            form.addRow("接続名", self.name)
+            form.addRow("ユーザー管理の URL", self.us)
+            form.addRow("グラント種別", self.grant)
+            form.addRow("OAuth クライアント ID", self.cid)
+            form.addRow("クライアントシークレット", self.secret)
+            form.addRow("スコープ", self.scope)
+            form.addRow("ユーザー名", self.user)
+            form.addRow("パスワード", self.pw)
+            form.addRow(self.tls)
+            form.addRow(QLabel("※ パスワードとシークレットは、このPCのこのユーザーでしか読めない形で暗号化して保存します。"))
+            self.grant.currentTextChanged.connect(self._grant_changed)
+            self._grant_changed(self.grant.currentText())
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(self.accept)
+            bb.rejected.connect(self.reject)
+            form.addRow(bb)
+
+        def _grant_changed(self, g):
+            for w in (self.user, self.pw):
+                w.setEnabled(g == "password")
+
+        def get_result(self):
+            c = self.conf
+            c.update(user_service_url=self.us.text().strip(), grant_type=self.grant.currentText(),
+                     client_id=self.cid.text().strip(), scope=self.scope.text().strip(),
+                     username=self.user.text().strip(), ignore_tls_errors=self.tls.isChecked())
+            if self.secret.text():
+                c["client_secret"] = forguncy.protect(self.secret.text())
+            if self.pw.text():
+                c["password"] = forguncy.protect(self.pw.text())
+            return self.name.text().strip(), c
+
+    # ---------------------------------------------------------- Forguncy 取得ジョブ
+    class JobDialog(QDialog):
+        def __init__(self, parent, job, connections):
+            super().__init__(parent)
+            self.setWindowTitle("Forguncy 取得ジョブの設定")
+            self.resize(700, 0)
+            self.job = copy.deepcopy(job)
+            sch = job.get("schedule", {})
+            lay = QVBoxLayout(self)
+            form = QFormLayout()
+            lay.addLayout(form)
+            self.name = QLineEdit(job.get("name", ""))
+            self.enabled = QCheckBox("有効")
+            self.enabled.setChecked(job.get("enabled", True) is not False)
+            self.conn = QComboBox()
+            self.conn.addItems(connections)
+            self.conn.setCurrentText(job.get("connection", ""))
+            self.app = QLineEdit(job.get("app_url", ""))
+            self.app.setPlaceholderText("http://Forguncyサーバー名/アプリ名")
+            self.cmd = QLineEdit(job.get("command", ""))
+            self.method = QComboBox()
+            self.method.addItems(["POST", "GET"])
+            self.method.setCurrentText(job.get("method", "POST"))
+            self.style = QComboBox()
+            self.style.addItems(["json", "form", "query"])
+            self.style.setCurrentText(job.get("param_style", "json"))
+            self.params = QPlainTextEdit("\n".join(f"{k}={v}" for k, v in (job.get("params") or {}).items()))
+            self.params.setPlaceholderText("1行に1つ「名前=値」で入力（例: 部署=製造1課）")
+            self.params.setFixedHeight(70)
+            form.addRow("ジョブ名", hbox(self.name, self.enabled))
+            form.addRow("Forguncy 接続", self.conn)
+            form.addRow("アプリの URL", self.app)
+            form.addRow("サーバーサイドコマンド名", self.cmd)
+            form.addRow("HTTP メソッド", hbox(self.method, QLabel("パラメーターの送り方"), self.style, None))
+            form.addRow("パラメーター", self.params)
+
+            g = QGroupBox("受け取り方")
+            gl = QFormLayout(g)
+            self.mode_a = QRadioButton("A. コマンドが返すファイル（PDF・画像・ZIP）を受け取り、保存先フォルダに置く")
+            self.mode_b = QRadioButton("B. コマンド自身が NAS に保存する（実行するだけ）")
+            (self.mode_b if job.get("mode") == "server" else self.mode_a).setChecked(True)
+            bg = QButtonGroup(self)
+            bg.addButton(self.mode_a)
+            bg.addButton(self.mode_b)
+            self.folder = QLineEdit(job.get("save_folder", ""))
+            self.folder.setPlaceholderText("サイネージのソースフォルダ（例: 自動作成の親フォルダの中のサブフォルダ）")
+            bf = QPushButton("参照…")
+            bf.clicked.connect(self._browse)
+            self.fname = QLineEdit(job.get("file_name", ""))
+            self.fname.setPlaceholderText("保存するファイル名（拡張子は自動）。表示順に関わるので番号を付けると便利")
+            gl.addRow(self.mode_a)
+            gl.addRow("保存先フォルダ", hbox(self.folder, bf))
+            gl.addRow("ファイル名", self.fname)
+            gl.addRow(self.mode_b)
+            lay.addWidget(g)
+            self.mode_a.toggled.connect(self._mode_changed)
+            self._mode_changed()
+
+            g2 = QGroupBox("実行のタイミング（管理PCの時刻）")
+            f2 = QFormLayout(g2)
+            self.interval = QSpinBox(minimum=0, maximum=1440, suffix=" 分ごと")
+            self.interval.setSpecialValueText("間隔では実行しない")
+            self.interval.setValue(int(float(sch.get("interval_min") or 0)))
+            self.window = QCheckBox("次の時間帯だけ")
+            self.window.setChecked(bool(sch.get("start") and sch.get("end")))
+            self.start = QTimeEdit(QTime.fromString(sch.get("start", "08:00"), "HH:mm"), displayFormat="HH:mm")
+            self.end = QTimeEdit(QTime.fromString(sch.get("end", "18:00"), "HH:mm"), displayFormat="HH:mm")
+            self.times = QLineEdit(", ".join(forguncy.parse_times(sch.get("times", []))))
+            self.times.setPlaceholderText("例: 07:30, 12:00, 16:45（空欄なら使わない）")
+            self.days = []
+            for i, n in enumerate(forguncy.WEEKDAY_NAMES):
+                cb = QCheckBox(n)
+                cb.setChecked(i in sch.get("weekdays", range(7)))
+                self.days.append(cb)
+            f2.addRow("間隔", hbox(self.interval, self.window, self.start, QLabel("〜"), self.end, None))
+            f2.addRow("決まった時刻", self.times)
+            f2.addRow("曜日", hbox(*self.days, None))
+            lay.addWidget(g2)
+
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(self._ok)
+            bb.rejected.connect(self.reject)
+            lay.addWidget(bb)
+
+        def _browse(self):
+            d = QFileDialog.getExistingDirectory(self, "保存先フォルダを選択", self.folder.text())
+            if d:
+                self.folder.setText(str(Path(d)))
+
+        def _mode_changed(self):
+            for w in (self.folder, self.fname):
+                w.setEnabled(self.mode_a.isChecked())
+
+        def _ok(self):
+            missing = [n for n, w in (("ジョブ名", self.name), ("アプリの URL", self.app),
+                                      ("コマンド名", self.cmd)) if not w.text().strip()]
+            if self.mode_a.isChecked() and not self.folder.text().strip():
+                missing.append("保存先フォルダ")
+            if not self.conn.currentText():
+                missing.append("Forguncy 接続（先に接続を登録してください）")
+            if missing:
+                QMessageBox.warning(self, "入力不足", "次を入力してください：\n" + "\n".join(missing))
+                return
+            self.accept()
+
+        def get_result(self):
+            params = {}
+            for line in self.params.toPlainText().splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    params[k.strip()] = v.strip()
+            sch = {"interval_min": self.interval.value(),
+                   "times": forguncy.parse_times(self.times.text()),
+                   "weekdays": [i for i, cb in enumerate(self.days) if cb.isChecked()]}
+            if self.window.isChecked():
+                sch.update(start=self.start.time().toString("HH:mm"), end=self.end.time().toString("HH:mm"))
+            j = self.job
+            j.update(name=self.name.text().strip(), enabled=self.enabled.isChecked(),
+                     connection=self.conn.currentText(), app_url=self.app.text().strip(),
+                     command=self.cmd.text().strip(), method=self.method.currentText(),
+                     param_style=self.style.currentText(), params=params,
+                     mode="download" if self.mode_a.isChecked() else "server",
+                     save_folder=self.folder.text().strip(), file_name=self.fname.text().strip(),
+                     schedule=sch)
+            return j
+
     # ---------------------------------------------------------- メイン
     class MainWindow(QMainWindow):
         def __init__(self):
@@ -201,6 +397,7 @@ def gui():
             tabs = QTabWidget()
             tabs.addTab(self._auto_tab(), "フォルダから自動作成")
             tabs.addTab(self._channels_tab(), "サイネージ（個別に作成）")
+            tabs.addTab(self._forguncy_tab(), "Forguncy 取得")
             tabs.addTab(self._displays_tab(), "表示PCの割り当て")
             tabs.addTab(self._settings_tab(), "設定")
 
@@ -511,6 +708,200 @@ def gui():
                 self.save()
                 self._reload_sources(r + d)
 
+
+        # ---------------- Forguncy
+        def _forguncy_tab(self):
+            w = QWidget()
+            lay = QVBoxLayout(w)
+            lay.addWidget(QLabel(
+                "Forguncy にログインしてサーバーサイドコマンドを実行し、レポートや画面の PDF をサイネージのソースフォルダへ取り込みます。\n"
+                "取り込んだフォルダを含むサイネージは自動で更新されます（自動更新が動作中であること）。"))
+            lay.addWidget(QLabel("接続（ログイン情報）"))
+            self.conn_list = QListWidget()
+            self.conn_list.setMaximumHeight(90)
+            self.conn_list.itemDoubleClicked.connect(lambda *_: self._edit_conn())
+            lay.addWidget(self.conn_list)
+            bs = []
+            for text, fn in (("追加", self._add_conn), ("編集", self._edit_conn), ("削除", self._del_conn),
+                             ("接続テスト", self._test_conn)):
+                b = QPushButton(text)
+                b.clicked.connect(fn)
+                bs.append(b)
+            lay.addLayout(hbox(*bs, None))
+
+            lay.addWidget(QLabel("取得ジョブ"))
+            self.job_tbl = QTableWidget(0, 4)
+            self.job_tbl.setHorizontalHeaderLabels(["ジョブ", "受け取り方・保存先", "実行のタイミング", "状態"])
+            self.job_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            self.job_tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+            self.job_tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            self.job_tbl.cellDoubleClicked.connect(lambda *_: self._edit_job())
+            lay.addWidget(self.job_tbl, 1)
+            bs = []
+            for text, fn in (("追加", self._add_job), ("編集", self._edit_job), ("複製", self._dup_job),
+                             ("削除", self._del_job), ("今すぐ実行", self._run_job_now), ("状態を更新", self._reload_jobs)):
+                b = QPushButton(text)
+                b.clicked.connect(fn)
+                bs.append(b)
+            lay.addLayout(hbox(*bs, None))
+            self._reload_conns()
+            self._reload_jobs()
+            return w
+
+        def _settings_data(self):
+            return load_json(SETTINGS_PATH, {})
+
+        def _conns(self):
+            return self._settings_data().get("forguncy_connections", {})
+
+        def _save_conns(self, conns):
+            s = self._settings_data()
+            s["forguncy_connections"] = conns
+            save_json(SETTINGS_PATH, s)
+            forguncy._connections.clear()
+
+        def _reload_conns(self):
+            self.conn_list.clear()
+            for n, c in self._conns().items():
+                who = c.get("username") if c.get("grant_type", "password") == "password" else "クライアント資格情報"
+                self.conn_list.addItem(f"{n}   {c.get('user_service_url', '')}   （{who}）")
+
+        def _cur_conn(self):
+            r = self.conn_list.currentRow()
+            names = list(self._conns())
+            return names[r] if 0 <= r < len(names) else None
+
+        def _add_conn(self):
+            dlg = ConnectionDialog(self, "", {"grant_type": "password"})
+            if dlg.exec():
+                name, conf = dlg.get_result()
+                if name:
+                    conns = self._conns()
+                    conns[name] = conf
+                    self._save_conns(conns)
+                    self._reload_conns()
+
+        def _edit_conn(self):
+            n = self._cur_conn()
+            if not n:
+                return
+            conns = self._conns()
+            dlg = ConnectionDialog(self, n, conns[n])
+            if dlg.exec():
+                name, conf = dlg.get_result()
+                conns.pop(n)
+                conns[name or n] = conf
+                self._save_conns(conns)
+                if name and name != n:      # ジョブ側の参照も付け替える
+                    for j in self.jobs():
+                        if j.get("connection") == n:
+                            j["connection"] = name
+                    self.save()
+                self._reload_conns()
+                self._reload_jobs()
+
+        def _del_conn(self):
+            n = self._cur_conn()
+            if n and QMessageBox.question(self, "削除", f"接続「{n}」を削除しますか？") == QMessageBox.Yes:
+                conns = self._conns()
+                conns.pop(n)
+                self._save_conns(conns)
+                self._reload_conns()
+
+        def _test_conn(self):
+            n = self._cur_conn()
+            if n:
+                self.run_task(f"接続テスト（{n}）", lambda: builder.log.info(forguncy.test_connection(n)))
+
+        def jobs(self):
+            return self.data.setdefault("forguncy_jobs", [])
+
+        def _reload_jobs(self, select=None):
+            self.job_tbl.setRowCount(0)
+            for j in self.jobs():
+                r = self.job_tbl.rowCount()
+                self.job_tbl.insertRow(r)
+                if j.get("mode") == "server":
+                    how = "B. サーバーが保存"
+                else:
+                    how = f"A. {Path(j.get('save_folder', '')) / (j.get('file_name') or j.get('name', ''))}"
+                name = j.get("name", "") + ("" if j.get("enabled", True) is not False else "（無効）")
+                try:
+                    status = forguncy.job_status(j)
+                except Exception:
+                    status = ""
+                for c, text in enumerate((name, how, forguncy.describe_schedule(j.get("schedule", {})), status)):
+                    item = QTableWidgetItem(text)
+                    item.setToolTip(text)
+                    self.job_tbl.setItem(r, c, item)
+            if select is not None:
+                self.job_tbl.selectRow(select)
+
+        def _cur_job(self):
+            r = self.job_tbl.currentRow()
+            return r if 0 <= r < len(self.jobs()) else None
+
+        def _job_names_ok(self, job, exclude=None):
+            if any(j.get("name") == job["name"] for i, j in enumerate(self.jobs()) if i != exclude):
+                QMessageBox.warning(self, "ジョブ", "同じ名前のジョブがあります")
+                return False
+            return True
+
+        def _add_job(self, base=None):
+            if not self._conns():
+                QMessageBox.information(self, "ジョブ", "先に「接続」を追加してください")
+                return
+            job = base or {"mode": "download", "method": "POST", "param_style": "json",
+                           "schedule": {"interval_min": 30, "weekdays": list(range(7))}}
+            dlg = JobDialog(self, job, list(self._conns()))
+            if dlg.exec():
+                j = dlg.get_result()
+                if self._job_names_ok(j):
+                    self.jobs().append(j)
+                    self.save()
+                    self._reload_jobs(len(self.jobs()) - 1)
+
+        def _edit_job(self):
+            r = self._cur_job()
+            if r is None:
+                return
+            dlg = JobDialog(self, self.jobs()[r], list(self._conns()))
+            if dlg.exec():
+                j = dlg.get_result()
+                if self._job_names_ok(j, exclude=r):
+                    self.jobs()[r] = j
+                    self.save()
+                    self._reload_jobs(r)
+
+        def _dup_job(self):
+            r = self._cur_job()
+            if r is not None:
+                j = copy.deepcopy(self.jobs()[r])
+                j["name"] = j.get("name", "") + "（コピー）"
+                self._add_job(j)
+
+        def _del_job(self):
+            r = self._cur_job()
+            if r is not None and QMessageBox.question(
+                    self, "削除", f"ジョブ「{self.jobs()[r].get('name')}」を削除しますか？\n"
+                                  "（取り込み済みのファイルは消えません）") == QMessageBox.Yes:
+                del self.jobs()[r]
+                self.save()
+                self._reload_jobs()
+
+        def _run_job_now(self):
+            r = self._cur_job()
+            if r is None:
+                return
+            name = self.jobs()[r].get("name")
+
+            def task():
+                ok = forguncy.run_due_jobs(force_names=[name])
+                if ok:
+                    builder.build(None)       # 取り込んだ内容をすぐサイネージに反映
+                return bool(ok)
+            self.run_task(f"{name} を今すぐ実行", task)
+
         # ---------------- 表示PC
         def _displays_tab(self):
             w = QWidget()
@@ -640,6 +1031,8 @@ def gui():
 
         def _task_done(self):
             ok = self.worker.ok
+            if hasattr(self, "job_tbl"):
+                self._reload_jobs(self._cur_job())
             self.append_log(f"--- 終了（{'成功' if ok else 'エラーあり。ログを確認してください'}）")
             self.worker = None
             for b in self.task_buttons:
