@@ -13,6 +13,7 @@ NAS のレイアウト:
     <nas_root>/displays.json              {"PC名": "チャンネルID"}
     <nas_root>/channels/<id>/manifest.json
     <nas_root>/channels/<id>/images/*.png
+    （分割画面の manifest.json は、区画の位置と、区画に出すチャンネルIDだけを持つ）
 """
 import hashlib
 import json
@@ -124,6 +125,13 @@ def all_channels(data=None):
     data = load_channels() if data is None else data
     chans = [dict(c) for c in data.get("channels", [])]
     ids = {c["id"] for c in chans}
+    splits = []
+    for sp in data.get("split_screens", []):
+        if sp["id"] in ids:
+            log.warning("分割画面のID「%s」は他と重複するため使いません", sp["id"])
+            continue
+        ids.add(sp["id"])
+        splits.append({**sp, "type": "split"})
     for root in data.get("auto_roots", []):
         rp = Path(root["path"])
         try:
@@ -143,7 +151,21 @@ def all_channels(data=None):
                           "width": int(root.get("width", 1920)), "height": int(root.get("height", 1080)),
                           "interval_sec": float(root.get("interval_sec", 10)),
                           "sources": [{"type": "folder", "path": str(d)}]})
-    return chans
+    return chans + splits
+
+
+def clean_zones(zones):
+    """区画（左・上・幅・高さを画面に対する % で指定）を検査し、画面内に収めて返す"""
+    out = []
+    for z in zones:
+        try:
+            x, y = (min(max(float(z[k]), 0.0), 100.0) for k in ("x", "y"))
+            w, h = min(float(z["w"]), 100.0 - x), min(float(z["h"]), 100.0 - y)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w > 0 and h > 0:
+            out.append({"x": x, "y": y, "w": w, "h": h, "channel": z.get("channel") or ""})
+    return out
 
 
 def copy_atomic(src: Path, dst: Path):
@@ -451,6 +473,28 @@ def build_channel(ch, settings, cache: RenderCache, pbi_factory):
     publish_channel(Path(settings["nas_root"]), ch, slides)
 
 
+def publish_split(nas_root: Path, ch, channels):
+    """分割画面を公開する。画像は持たず、どの区画にどのチャンネルを出すかだけを書く"""
+    zones = clean_zones(ch.get("zones", []))
+    if not zones:
+        raise RuntimeError("区画がありません")
+    normal = {c["id"] for c in channels if c.get("type") != "split"}
+    for i, z in enumerate(zones, 1):
+        if z["channel"] not in normal:
+            log.warning("  区画%d のチャンネル「%s」が見つかりません", i, z["channel"] or "未設定")
+    body = {"zones": zones, "gap": max(0, int(ch.get("gap", 0)))}
+    signature = hashlib.sha1(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    path = nas_root / "channels" / ch["id"] / "manifest.json"
+    log.info("■ 分割画面 %s（%s）%d 区画", ch["id"], ch.get("name", ""), len(zones))
+    if load_json(path, {}).get("signature") == signature:
+        log.info("  変更なし")
+        return
+    save_json(path, {"type": "split", "channel": ch["id"], "name": ch.get("name", ""),
+                     "signature": signature, "published": time.strftime("%Y-%m-%d %H:%M:%S"),
+                     "slides": [], **body})
+    log.info("  公開しました")
+
+
 def publish_channel(nas_root: Path, ch, slides):
     dst = nas_root / "channels" / ch["id"]
     img_dir = dst / "images"
@@ -510,7 +554,10 @@ def build(channel_ids=None):
                 if channel_ids and ch["id"] not in channel_ids:
                     continue
                 try:
-                    build_channel(ch, settings, cache, pbi_factory)
+                    if ch.get("type") == "split":
+                        publish_split(Path(settings["nas_root"]), ch, channels)
+                    else:
+                        build_channel(ch, settings, cache, pbi_factory)
                 except Exception as e:
                     ok = False
                     log.error("  チャンネル %s は公開しませんでした（前回の内容を表示継続）: %s", ch["id"], e)

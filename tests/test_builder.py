@@ -295,3 +295,28 @@ def test_watcher_heartbeat(b):
     assert b.watch_status()[0] is False
     b.Watcher().poll()
     assert b.watch_status()[0] is True
+
+
+# ---------------------------------------------------------------- 画面分割
+def test_split_screen_publish_and_watch(b, tmp_path):
+    make_pdf(tmp_path / "root" / "A" / "a.pdf", 1)
+    data = {"auto_roots": [{"path": str(tmp_path / "root")}], "split_screens": [
+        {"id": "sp", "gap": 4, "zones": [{"x": 0, "y": 0, "w": 50, "h": 100, "channel": "A"},
+                                         {"x": 50, "y": 0, "w": 80, "h": 100, "channel": "A"}]}]}
+    b.save_json(b.CHANNELS_PATH, data)
+    w = b.Watcher()
+    assert sorted(w.poll()) == ["A", "sp"]
+    m = manifest(b, "sp")
+    assert m["type"] == "split" and m["gap"] == 4
+    assert m["zones"][1]["w"] == 50                       # 画面からはみ出す分は切り詰める
+    assert w.poll() == []
+    data["split_screens"][0]["zones"].pop()
+    b.save_json(b.CHANNELS_PATH, data)
+    assert w.poll() == ["sp"]                             # 区画の変更だけなら、画像は作り直さない
+    assert len(manifest(b, "sp")["zones"]) == 1
+
+
+def test_split_screen_id_conflict_is_ignored(b):
+    chans = b.all_channels({"channels": [{"id": "x", "sources": []}],
+                            "split_screens": [{"id": "x", "zones": []}]})
+    assert len(chans) == 1 and chans[0].get("type") != "split"

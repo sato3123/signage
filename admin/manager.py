@@ -71,7 +71,8 @@ def gui():
         QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
         QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
         QCheckBox, QRadioButton, QTimeEdit, QGroupBox, QButtonGroup)
-    from PySide6.QtCore import QTime
+    from PySide6.QtCore import QRectF, QTime
+    from PySide6.QtGui import QColor, QPainter
     import forguncy
 
     def hbox(*widgets):
@@ -380,6 +381,54 @@ def gui():
                      schedule=sch)
             return j
 
+    # ---------------------------------------------------------- 画面分割
+    SPLIT_TEMPLATES = {     # (左, 上, 幅, 高さ) を画面に対する % で
+        "左右に2分割": [(0, 0, 50, 100), (50, 0, 50, 100)],
+        "上下に2分割": [(0, 0, 100, 50), (0, 50, 100, 50)],
+        "左を大きく＋右": [(0, 0, 70, 100), (70, 0, 30, 100)],
+        "左を大きく＋右に2段": [(0, 0, 66.7, 100), (66.7, 0, 33.3, 50), (66.7, 50, 33.3, 50)],
+        "上を大きく＋下に帯": [(0, 0, 100, 80), (0, 80, 100, 20)],
+        "左右に3分割": [(0, 0, 33.3, 100), (33.3, 0, 33.4, 100), (66.7, 0, 33.3, 100)],
+        "上下に3分割": [(0, 0, 100, 33.3), (0, 33.3, 100, 33.4), (0, 66.7, 100, 33.3)],
+        "4分割": [(0, 0, 50, 50), (50, 0, 50, 50), (0, 50, 50, 50), (50, 50, 50, 50)],
+    }
+
+    def zones_overlap(zones):
+        for i, a in enumerate(zones):
+            for c in zones[i + 1:]:
+                if (min(a["x"] + a["w"], c["x"] + c["w"]) - max(a["x"], c["x"]) > 0.05
+                        and min(a["y"] + a["h"], c["y"] + c["h"]) - max(a["y"], c["y"]) > 0.05):
+                    return True
+        return False
+
+    class SplitPreview(QWidget):
+        COLORS = ("#3b6ea5", "#4f8a5b", "#a5673b", "#7a5195", "#2f8f8f", "#a03d55")
+
+        def __init__(self):
+            super().__init__()
+            self.screen = None
+            self.setMinimumSize(260, 180)
+
+        def show_screen(self, screen):
+            self.screen = screen
+            self.update()
+
+        def paintEvent(self, _):
+            if not self.screen:
+                return
+            p = QPainter(self)
+            ratio = 9 / 16 if self.screen.get("portrait") else 16 / 9
+            w = min(self.width() - 4, (self.height() - 4) * ratio)
+            h = w / ratio
+            ox, oy = (self.width() - w) / 2, (self.height() - h) / 2
+            p.fillRect(QRectF(ox, oy, w, h), QColor("#111"))
+            for i, z in enumerate(builder.clean_zones(self.screen.get("zones", []))):
+                r = QRectF(ox + w * z["x"] / 100, oy + h * z["y"] / 100, w * z["w"] / 100, h * z["h"] / 100)
+                r.adjust(1.5, 1.5, -1.5, -1.5)
+                p.fillRect(r, QColor(self.COLORS[i % len(self.COLORS)]))
+                p.setPen(QColor("white"))
+                p.drawText(r, Qt.AlignCenter | Qt.TextWordWrap, f"{i + 1}\n{z['channel'] or '（未設定）'}")
+
     # ---------------------------------------------------------- メイン
     class MainWindow(QMainWindow):
         def __init__(self):
@@ -389,6 +438,7 @@ def gui():
             self.data = load_json(CHANNELS_PATH, {"channels": []})
             self.cur = None
             self.worker = None
+            self._ids_cache = ("", 0.0, [])
             self.bridge = LogBridge()
             self.bridge.line.connect(self.append_log)
             builder.setup_logging()
@@ -397,9 +447,11 @@ def gui():
             tabs = QTabWidget()
             tabs.addTab(self._auto_tab(), "フォルダから自動作成")
             tabs.addTab(self._channels_tab(), "サイネージ（個別に作成）")
+            tabs.addTab(self._split_tab(), "画面分割")
             tabs.addTab(self._forguncy_tab(), "Forguncy 取得")
             tabs.addTab(self._displays_tab(), "表示PCの割り当て")
             tabs.addTab(self._settings_tab(), "設定")
+            tabs.currentChanged.connect(lambda *_: self._refresh_channel_choices())
 
             self.log = QPlainTextEdit(readOnly=True)
             self.log.setMaximumBlockCount(5000)
@@ -415,13 +467,14 @@ def gui():
                 lambda: builder.PowerBICapture.interactive_login(builder.load_settings())))
             self.task_buttons = [self.btn_build_all, self.btn_build_one, self.btn_player, self.btn_login]
 
+            self.task_buttons.append(self.b_split_publish)
             split = QSplitter(Qt.Vertical)
             split.addWidget(tabs)
             bottom = QWidget()
             bl = QVBoxLayout(bottom)
             bl.setContentsMargins(0, 0, 0, 0)
             self.watch_label = QLabel()
-            bl.addLayout(hbox(*self.task_buttons, None, self.watch_label))
+            bl.addLayout(hbox(*self.task_buttons[:4], None, self.watch_label))
             bl.addWidget(self.log)
             split.addWidget(bottom)
             split.setSizes([520, 240])
@@ -429,6 +482,7 @@ def gui():
 
             self._reload_channel_list()
             self._reload_auto_roots()
+            self._reload_splits(0)
             self._update_watch_status()
             self.watch_timer = QTimer(self)
             self.watch_timer.timeout.connect(self._update_watch_status)
@@ -615,7 +669,7 @@ def gui():
                 cid = cid.strip()
                 if not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
                     QMessageBox.warning(self, title, "半角英数字・-・_ で入力してください")
-                elif any(c["id"] == cid for c in self.channels()):
+                elif cid in self._channel_ids():
                     QMessageBox.warning(self, title, "同じIDが既にあります")
                 else:
                     return cid
@@ -708,6 +762,199 @@ def gui():
                 self.save()
                 self._reload_sources(r + d)
 
+
+        # ---------------- 画面分割
+        def _channel_ids(self, with_splits=True):
+            # NAS に届かないと一覧の取得に時間がかかるため、設定が同じなら10秒間は結果を使い回す
+            key = builder.json.dumps(self.data, sort_keys=True)
+            if self._ids_cache[0] != key or time.time() - self._ids_cache[1] > 10:
+                self._ids_cache = (key, time.time(), builder.all_channels(self.data))
+            return [c["id"] for c in self._ids_cache[2] if with_splits or c.get("type") != "split"]
+
+        def _refresh_channel_choices(self):
+            """タブを切り替えたとき、増えたチャンネルや分割画面を選択肢に反映する"""
+            for table, col, ids in ((self.tbl, 1, self._channel_ids()),
+                                    (self.zone_tbl, 4, self._channel_ids(False))):
+                for r in range(table.rowCount()):
+                    cb = table.cellWidget(r, col)
+                    text = cb.currentText()
+                    cb.blockSignals(True)
+                    cb.clear()
+                    cb.addItems(ids + ([text] if text and text not in ids else []))
+                    cb.setCurrentIndex(cb.findText(text) if text else -1)
+                    cb.blockSignals(False)
+
+        def _split_tab(self):
+            w = QWidget()
+            lay = QHBoxLayout(w)
+            left = QVBoxLayout()
+            self.split_list = QListWidget()
+            self.split_list.currentRowChanged.connect(self._on_split_selected)
+            b_add, b_del = QPushButton("追加"), QPushButton("削除")
+            b_add.clicked.connect(self._add_split)
+            b_del.clicked.connect(self._del_split)
+            left.addWidget(QLabel("分割画面"))
+            left.addWidget(self.split_list)
+            left.addLayout(hbox(b_add, b_del))
+
+            self.split_editor = QWidget()
+            form = QVBoxLayout(self.split_editor)
+            form.addWidget(QLabel("区画ごとにチャンネルを選びます。区画はそれぞれの表示秒数で別々に切り替わります。\n"
+                                  "作った分割画面は「表示PCの割り当て」タブで、チャンネルと同じように選べます。"))
+            self.sp_name = QLineEdit()
+            self.sp_name.editingFinished.connect(self._commit_split)
+            self.sp_dir = QComboBox()
+            self.sp_dir.addItems(["横型", "縦型"])
+            self.sp_dir.activated.connect(self._commit_split)
+            self.sp_gap = QSpinBox(minimum=0, maximum=100, suffix=" px")
+            self.sp_gap.valueChanged.connect(self._commit_split)
+            self.sp_tpl = QComboBox()
+            self.sp_tpl.addItem("ひな形を選ぶ…")
+            self.sp_tpl.addItems(list(SPLIT_TEMPLATES))
+            self.sp_tpl.activated.connect(self._apply_template)
+            form.addLayout(hbox(QLabel("表示名"), self.sp_name, QLabel("プレビューの向き"), self.sp_dir,
+                                QLabel("区画のすき間"), self.sp_gap))
+            self.zone_tbl = QTableWidget(0, 5)
+            self.zone_tbl.setHorizontalHeaderLabels(["左 %", "上 %", "幅 %", "高さ %", "チャンネル"])
+            self.zone_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+            self.zone_tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+            self.preview = SplitPreview()
+            mid = QHBoxLayout()
+            mid.addWidget(self.zone_tbl, 3)
+            mid.addWidget(self.preview, 2)
+            z_add, z_del = QPushButton("区画を追加"), QPushButton("区画を削除")
+            z_add.clicked.connect(self._add_zone)
+            z_del.clicked.connect(self._del_zone)
+            self.b_split_publish = QPushButton("この分割画面を公開")
+            self.b_split_publish.clicked.connect(self._publish_split)
+            self.sp_warn = QLabel()
+            self.sp_warn.setStyleSheet("color: #c00;")
+            form.addLayout(hbox(QLabel("分け方"), self.sp_tpl, z_add, z_del, None, self.b_split_publish))
+            form.addLayout(mid, 1)
+            form.addWidget(self.sp_warn)
+            lay.addLayout(left, 1)
+            lay.addWidget(self.split_editor, 4)
+            return w
+
+        def splits(self):
+            return self.data.setdefault("split_screens", [])
+
+        def _cur_split(self):
+            r = self.split_list.currentRow()
+            return self.splits()[r] if 0 <= r < len(self.splits()) else None
+
+        def _reload_splits(self, select):
+            self.split_list.blockSignals(True)
+            self.split_list.clear()
+            for sp in self.splits():
+                self.split_list.addItem(f"{sp.get('name') or sp['id']}  [{sp['id']}]")
+            self.split_list.setCurrentRow(min(select, len(self.splits()) - 1))
+            self.split_list.blockSignals(False)
+            self._on_split_selected()
+
+        def _on_split_selected(self, *_):
+            sp = self._cur_split()
+            self.split_editor.setEnabled(sp is not None)
+            self.sp_gap.blockSignals(True)
+            self.sp_name.setText(sp.get("name", "") if sp else "")
+            self.sp_dir.setCurrentIndex(1 if sp and sp.get("portrait") else 0)
+            self.sp_gap.setValue(int(sp.get("gap", 0)) if sp else 0)
+            self.sp_gap.blockSignals(False)
+            self._reload_zones()
+
+        def _reload_zones(self):
+            sp = self._cur_split()
+            self.zone_tbl.setRowCount(0)
+            ids = self._channel_ids(False)
+            for r, z in enumerate(sp["zones"] if sp else []):
+                self.zone_tbl.insertRow(r)
+                for c, k in enumerate(("x", "y", "w", "h")):
+                    sb = QDoubleSpinBox(minimum=0 if c < 2 else 1, maximum=100, decimals=1)
+                    sb.setValue(float(z[k]))
+                    sb.valueChanged.connect(self._commit_split)
+                    self.zone_tbl.setCellWidget(r, c, sb)
+                cb = QComboBox()
+                ch = z.get("channel", "")
+                cb.addItems(ids + ([ch] if ch and ch not in ids else []))
+                cb.setCurrentIndex(cb.findText(ch) if ch else -1)
+                cb.currentIndexChanged.connect(self._commit_split)
+                self.zone_tbl.setCellWidget(r, 4, cb)
+            self._check_split()
+
+        def _commit_split(self, *_):
+            sp = self._cur_split()
+            if not sp:
+                return
+            sp.update(name=self.sp_name.text().strip(), gap=self.sp_gap.value(),
+                      portrait=self.sp_dir.currentIndex() == 1,
+                      zones=[{**{k: round(self.zone_tbl.cellWidget(r, c).value(), 1)
+                                 for c, k in enumerate(("x", "y", "w", "h"))},
+                              "channel": self.zone_tbl.cellWidget(r, 4).currentText()}
+                             for r in range(self.zone_tbl.rowCount())])
+            self.split_list.currentItem().setText(f"{sp['name'] or sp['id']}  [{sp['id']}]")
+            self.save()
+            self._check_split()
+
+        def _check_split(self):
+            sp = self._cur_split()
+            self.preview.show_screen(sp)
+            msg = []
+            if sp:
+                zones = sp["zones"]
+                if any(z["x"] + z["w"] > 100.05 or z["y"] + z["h"] > 100.05 for z in zones):
+                    msg.append("画面からはみ出す区画があります（はみ出した分は切り詰めます）")
+                if zones_overlap(zones):
+                    msg.append("区画が重なっています")
+                if any(not z.get("channel") for z in zones):
+                    msg.append("チャンネルが未設定の区画があります")
+            self.sp_warn.setText(" ／ ".join(msg))
+
+        def _add_split(self):
+            sid = self._ask_id("分割画面の追加")
+            if sid:
+                self.splits().append({"id": sid, "name": sid, "gap": 0, "portrait": False,
+                                      "zones": [dict(zip("xywh", z), channel="")
+                                                for z in SPLIT_TEMPLATES["左右に2分割"]]})
+                self.save()
+                self._reload_splits(len(self.splits()) - 1)
+
+        def _del_split(self):
+            sp = self._cur_split()
+            if sp and QMessageBox.question(self, "削除", f"分割画面「{sp['id']}」を削除しますか？\n"
+                                           "（中で使っているチャンネルは消えません）") == QMessageBox.Yes:
+                self.splits().remove(sp)
+                self.save()
+                self._reload_splits(0)
+
+        def _apply_template(self, i):
+            sp = self._cur_split()
+            if sp and i > 0:       # 選択済みのチャンネルは、上の区画から順に引き継ぐ
+                chans = [z.get("channel", "") for z in sp["zones"]]
+                sp["zones"] = [dict(zip("xywh", z), channel=chans[n] if n < len(chans) else "")
+                               for n, z in enumerate(SPLIT_TEMPLATES[self.sp_tpl.itemText(i)])]
+                self.save()
+                self._reload_zones()
+            self.sp_tpl.setCurrentIndex(0)
+
+        def _add_zone(self):
+            sp = self._cur_split()
+            if sp:
+                sp["zones"].append({"x": 0, "y": 0, "w": 50, "h": 50, "channel": ""})
+                self.save()
+                self._reload_zones()
+
+        def _del_zone(self):
+            sp, r = self._cur_split(), self.zone_tbl.currentRow()
+            if sp and r >= 0 and len(sp["zones"]) > 1:
+                del sp["zones"][r]
+                self.save()
+                self._reload_zones()
+
+        def _publish_split(self):
+            sp = self._cur_split()
+            if sp:       # 中で使うチャンネルも合わせて作る
+                ids = {sp["id"]} | {z["channel"] for z in sp["zones"] if z.get("channel")}
+                self.run_task(f"分割画面 {sp['id']} を公開", lambda: builder.build(ids))
 
         # ---------------- Forguncy
         def _forguncy_tab(self):
@@ -926,10 +1173,7 @@ def gui():
             self.tbl.setItem(r, 0, QTableWidgetItem(host))
             cb = QComboBox()
             cb.setEditable(True)
-            try:
-                ids = [c["id"] for c in builder.all_channels(self.data)]
-            except Exception:
-                ids = [c["id"] for c in self.channels()]
+            ids = self._channel_ids()
             cb.addItems(ids + ([ch] if ch and ch not in ids else []))
             cb.setCurrentText(ch)
             self.tbl.setCellWidget(r, 1, cb)

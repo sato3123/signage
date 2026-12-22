@@ -10,11 +10,13 @@
 4. 新しいプレーヤーを配信          : 表示側が自動で更新・再起動するか
 5. SignageAdmin --watch           : ソースにファイルを足すと、表示側まで自動で反映されるか
 6. SignageAdmin --forguncy-run    : 模擬 Forguncy にログインして PDF を取得し、表示側まで反映されるか
+7. 分割画面                        : 割り当てを分割画面に変えると、表示側が区画に分かれるか
 """
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -152,6 +154,21 @@ def main():
             assert ok, "Forguncy PDF was not reflected on the display"
         finally:
             fake.close()
+
+        print("7) split screen", flush=True)
+        c = json.load(open(admin / "channels.json", encoding="utf-8"))
+        make_pdf(work / "src2" / "x.pdf", 2)
+        c["channels"].append({"id": "side", "sources": [{"type": "folder", "path": str(work / "src2")}]})
+        c["split_screens"] = [{"id": "split1", "gap": 6, "zones": [
+            {"x": 0, "y": 0, "w": 70, "h": 100, "channel": "lobby"},
+            {"x": 70, "y": 0, "w": 30, "h": 100, "channel": "side"}]}]
+        json.dump(c, open(admin / "channels.json", "w", encoding="utf-8"), ensure_ascii=False)
+        json.dump({socket.gethostname(): "split1"}, open(nas / "displays.json", "w", encoding="utf-8"))
+        r = subprocess.run([admin_exe, "--build"], env=env, timeout=600)
+        assert r.returncode == 0
+        ok = wait_for(plog, "更新: 分割画面 split1 / 2 区画 / 計 9 枚", 120)
+        print(plog.read_text(encoding="utf-8")[-600:])
+        assert ok, "split screen was not reflected on the display"
     finally:
         kill_tree(proc)
     print("SMOKE TEST PASSED")

@@ -86,12 +86,12 @@ def test_player_window_cycles_slides(player_mod, published):
     seen = []
     for _ in range(4):
         w.next_slide()
-        seen.append(w.index)
-        assert not w.label.pixmap().isNull()
+        seen.append(w.views[0].index)
+        assert not w.views[0].label.pixmap().isNull()
     assert seen == [0, 1, 2, 0]
-    assert w.timer.interval() == 7000
+    assert w.views[0].timer.interval() == 7000
     w.next_slide(-1)
-    assert w.index == 2
+    assert w.views[0].index == 2
     w.close()
     app.processEvents()
 
@@ -178,21 +178,111 @@ def test_player_redraws_immediately_when_current_page_updated(player_mod, publis
     w.resize(640, 360)
     w.next_slide()
     w.next_slide()                                     # a.pdf p2 を表示中
-    assert w.slides[w.index]["label"] == "s1/a.pdf p2"
-    before = w.label.pixmap().toImage()
+    assert w.views[0].slides[w.views[0].index]["label"] == "s1/a.pdf p2"
+    before = w.views[0].label.pixmap().toImage()
 
     make_pdf(tmp_path / "s1" / "a.pdf", 2, "CHANGED")   # 中身を差し替え
     os.utime(tmp_path / "s1" / "a.pdf", (time.time() - 2, time.time() - 2))
     b.build()
     s.sync_once()
     w.mark_updated()
-    assert w.slides[w.index]["label"] == "s1/a.pdf p2"   # 同じページのまま
-    assert w.label.pixmap().toImage() != before          # 絵は新しい
+    assert w.views[0].slides[w.views[0].index]["label"] == "s1/a.pdf p2"   # 同じページのまま
+    assert w.views[0].label.pixmap().toImage() != before          # 絵は新しい
 
     (tmp_path / "s1" / "a.pdf").unlink()                 # 表示中のファイルが削除された
     b.build()
     s.sync_once()
     w.mark_updated()
-    assert w.slides[w.index]["label"] == "s1/b.pdf p1"   # すぐ次のページへ
+    assert w.views[0].slides[w.views[0].index]["label"] == "s1/b.pdf p1"   # すぐ次のページへ
     w.close()
     app.processEvents()
+
+
+# ---------------------------------------------------------------- 画面分割
+@pytest.fixture
+def split_nas(b, tmp_path):
+    make_pdf(tmp_path / "s1" / "a.pdf", 2, "A")
+    make_pdf(tmp_path / "s2" / "b.pdf", 3, "B")
+    b.save_json(b.CHANNELS_PATH, {
+        "channels": [
+            {"id": "main", "interval_sec": 7, "sources": [{"type": "folder", "path": str(tmp_path / "s1")}]},
+            {"id": "side", "interval_sec": 3, "sources": [{"type": "folder", "path": str(tmp_path / "s2")}]}],
+        "split_screens": [{"id": "lobby", "name": "分割", "gap": 10, "zones": [
+            {"x": 0, "y": 0, "w": 75, "h": 100, "channel": "main"},
+            {"x": 75, "y": 0, "w": 25, "h": 100, "channel": "side"}]}]})
+    assert b.build()
+    return b.NAS
+
+
+def test_split_zones_rotate_independently(player_mod, split_nas):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    cfg = cfg_for(player_mod, split_nas)
+    events = []
+    s = player_mod.Syncer(cfg, lambda: events.append("u"), lambda: None)
+    s.sync_once()
+    s.sync_once()
+    assert events == ["u"]                                  # 変更がなければ通知しない
+    w = player_mod.SignageWindow(cfg)
+    w.resize(1000, 500)
+    w.next_slide()
+    left, right = w.views
+    assert (left.x(), left.width(), left.height()) == (0, 745, 500)      # すき間 10px は内側の辺だけ
+    assert (right.x(), right.width()) == (755, 245)
+    assert [v.timer.interval() for v in w.views] == [7000, 3000]
+    assert left.label.pixmap().width() <= 745 and right.label.pixmap().width() <= 245
+    right.next_slide()                                      # 片方だけ進めても、もう片方は変わらない
+    assert (left.index, right.index) == (0, 1)
+    w.close()
+    app.processEvents()
+
+
+def test_split_updates_only_changed_zone_and_can_go_back(player_mod, split_nas, b, tmp_path):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    cfg = cfg_for(player_mod, split_nas)
+    s = player_mod.Syncer(cfg, lambda: None, lambda: None)
+    s.sync_once()
+    w = player_mod.SignageWindow(cfg)
+    w.resize(1000, 500)
+    w.next_slide()
+    w.views[0].next_slide()
+    make_pdf(tmp_path / "s2" / "c.pdf", 1, "C")
+    b.build()
+    s.sync_once()
+    w.mark_updated()
+    assert w.views[0].index == 1 and [len(v.slides) for v in w.views] == [2, 4]
+
+    # NAS が見えなくても、手元の内容で分割表示できる
+    w2 = player_mod.SignageWindow(cfg)
+    w2.resize(1000, 500)
+    w2.next_slide()
+    assert [len(v.slides) for v in w2.views] == [2, 4]
+
+    # 分割をやめて1チャンネルの全画面に戻す
+    (split_nas / "displays.json").write_text(json.dumps({socket.gethostname(): "side"}), encoding="utf-8")
+    s.sync_once()
+    w.mark_updated()
+    assert len(w.views) == 1 and w.views[0].width() == 1000 and len(w.views[0].slides) == 4
+    for x in (w, w2):
+        x.close()
+    app.processEvents()
+
+
+def test_split_missing_channel_leaves_other_zone_working(player_mod, split_nas, b):
+    d = json.loads(b.CHANNELS_PATH.read_text(encoding="utf-8"))
+    d["split_screens"][0]["zones"][1]["channel"] = "nothing"
+    b.save_json(b.CHANNELS_PATH, d)
+    assert b.build()
+    s = player_mod.Syncer(cfg_for(player_mod, split_nas), lambda: None, lambda: None)
+    s.sync_once()
+    zones = json.loads(s.manifest.read_text(encoding="utf-8"))["zones"]
+    assert [len(z["slides"]) for z in zones] == [2, 0]
+
+
+def test_split_does_not_switch_until_images_arrive(player_mod, split_nas):
+    shutil.rmtree(split_nas / "channels" / "side" / "images")
+    events = []
+    s = player_mod.Syncer(cfg_for(player_mod, split_nas), lambda: events.append("u"), lambda: None)
+    s.sync_once()
+    assert events == [] and not s.manifest.exists()

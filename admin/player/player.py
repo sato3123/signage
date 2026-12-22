@@ -4,6 +4,7 @@
 
 このファイルは管理PCから NAS に配信され、表示PCの launcher.pyw が自動で取り込みます。
 変換は管理PCが済ませているので、ここでは NAS の画像をローカルにコピーして表示するだけです。
+画面を分割する場合は、区画ごとに別のチャンネルを、それぞれの秒数で切り替えます。
 
     <表示PCのルート>/display.json   端末ごとの設定
     <表示PCのルート>/app/            このプログラム（自動更新）
@@ -125,38 +126,82 @@ class Syncer:
             return
 
         ch = self.channel(True)
-        src = self.nas / "channels" / ch
-        remote = load_json(src / "manifest.json", None)
+        remote = load_json(self.nas / "channels" / ch / "manifest.json", None)
         if remote is None:
             log.error("チャンネル %s の manifest.json がありません", ch)
             return
         local = load_json(self.manifest, {})
-        if local.get("signature") == remote.get("signature") and local.get("channel") == ch:
+        known = {z["channel"]: {k: z.get(k) for k in ("channel", "signature", "slides")}
+                 for z in state_zones(local) if z.get("channel")}
+        try:
+            if remote.get("type") == "split":
+                state = {"type": "split", "channel": ch, "gap": remote.get("gap", 0),
+                         "zones": [{**{k: z[k] for k in ("x", "y", "w", "h")}, **self._fetch(z["channel"], known)}
+                                   for z in remote.get("zones", [])]}
+            else:
+                state = self._fetch(ch, known, remote)
+        except OSError as e:
+            log.warning("画像のコピーに失敗。次回に再試行します: %s", e)
+            return   # 揃わないうちは切り替えない
+        if state_key(state) == state_key(local):
             return
 
-        for s in remote.get("slides", []):
-            dst = self.images / s["file"]
-            if dst.exists():
-                continue
-            part = dst.with_name("." + dst.name + ".part")
-            try:
-                shutil.copyfile(src / "images" / s["file"], part)
-                os.replace(part, dst)
-            except OSError as e:
-                log.warning("画像のコピーに失敗。次回に再試行します: %s", e)
-                return   # 揃わないうちは切り替えない
-
-        remote["channel"] = ch
-        save_json(self.manifest, remote)
-        keep = {s["file"] for s in remote.get("slides", [])}
+        save_json(self.manifest, state)
+        zones = state_zones(state)
+        keep = {s["file"] for z in zones for s in z["slides"]}
         for p in self.images.iterdir():
             if p.name not in keep:
                 try:
                     p.unlink()
                 except OSError:
                     pass
-        log.info("更新: チャンネル %s / %d 枚 (%s)", ch, len(remote.get("slides", [])), remote.get("published", ""))
+        count = sum(len(z["slides"]) for z in zones)
+        if state.get("type") == "split":
+            log.info("更新: 分割画面 %s / %d 区画 / 計 %d 枚", ch, len(zones), count)
+        else:
+            log.info("更新: チャンネル %s / %d 枚 (%s)", ch, count, remote.get("published", ""))
         self.on_updated()
+
+    def _fetch(self, ch, known, remote=None):
+        """1チャンネル分の画像をローカルに揃える。揃えられないときは手元の内容を使い、無ければ OSError"""
+        src = self.nas / "channels" / ch
+        if remote is None:
+            remote = load_json(src / "manifest.json", None) if ch else None
+            if remote is None or remote.get("type") == "split":
+                log.error("区画に表示するチャンネル「%s」がありません", ch)
+                return known.get(ch) or {"channel": ch, "signature": "", "slides": []}
+        old = known.get(ch)
+        if old and old.get("signature") == remote.get("signature"):
+            return old
+        slides = remote.get("slides", [])
+        try:
+            for s in slides:
+                dst = self.images / s["file"]
+                if not dst.exists():
+                    part = dst.with_name("." + dst.name + ".part")
+                    shutil.copyfile(src / "images" / s["file"], part)
+                    os.replace(part, dst)
+        except OSError as e:
+            if not old:
+                raise
+            log.warning("画像のコピーに失敗。次回に再試行します: %s", e)
+            return old
+        return {"channel": ch, "signature": remote.get("signature"), "slides": slides}
+
+
+def state_zones(state):
+    """手元の manifest を区画のリストにする（分割なしは、画面全体の1区画）"""
+    if state.get("type") == "split":
+        zones = state.get("zones", [])
+    else:
+        zones = [{"channel": state.get("channel", ""), "signature": state.get("signature"),
+                  "slides": state.get("slides", [])}]
+    return [{"x": 0, "y": 0, "w": 100, "h": 100, **z} for z in zones]
+
+
+def state_key(state):
+    return (state.get("type"), state.get("channel"), state.get("gap", 0),
+            [(z["x"], z["y"], z["w"], z["h"], z.get("channel"), z.get("signature")) for z in state_zones(state)])
 
 
 # --------------------------------------------------------------------------
@@ -165,63 +210,45 @@ class Bridge(QObject):
     update_available = Signal()
 
 
-class SignageWindow(QWidget):
-    def __init__(self, cfg):
-        super().__init__()
-        self.cfg = cfg
+class SlideView(QWidget):
+    """1区画分の表示。区画ごとに独立して切り替わる"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.channel = None
         self.slides, self.index = [], -1
-        self.reload_pending = True
-
-        pal = self.palette()
-        pal.setColor(QPalette.Window, QColor(cfg["background_color"]))
-        self.setPalette(pal)
-        self.setAutoFillBackground(True)
-        self.setCursor(Qt.BlankCursor)
-
         self.label = QLabel(alignment=Qt.AlignCenter)
         self.label.setStyleSheet("color:#888;")
-        self.label.setFont(QFont("Meiryo", 28))
+        self.label.setWordWrap(True)
+        self.label.setMinimumSize(1, 1)          # 画像の大きさに引きずられず、区画の大きさに従う
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.label)
-
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.next_slide)
 
-    def mark_updated(self):
+    def update_slides(self, channel, new):
         """新しい内容が届いたらすぐ反映する"""
-        action = self._reload()
-        if action == "redraw":        # 表示中のページの中身が更新された → その場で描き替え
+        old, old_index = self.slides, self.index
+        cur = old[old_index] if 0 <= old_index < len(old) and channel == self.channel else None
+        self.channel, self.slides = channel, new
+        if cur is None or not new:               # 初めての表示／別のチャンネルになった
+            self.index = -1
+            return self.next_slide()
+        files = [s["file"] for s in new]
+        labels = [s.get("label") for s in new]
+        if cur["file"] in files:                 # 表示中のページに変更なし → そのまま
+            self.index = files.index(cur["file"])
+        elif cur.get("label") and cur["label"] in labels:   # 中身が更新された → その場で描き替え
+            self.index = labels.index(cur["label"])
             if not self._draw(self.index):
                 self.next_slide()
-        elif action == "next":        # 表示中のページが消えた／初めての表示 → すぐ次へ
+        else:                                    # 表示中のページが消えた → すぐ次へ
+            self.index = min(old_index, len(new)) - 1
             self.next_slide()
 
-    def _reload(self):
-        """manifest を読み直す。戻り値: "none" / "redraw" / "next" """
-        self.reload_pending = False
-        m = load_json(CACHE / "manifest.json", {})
-        new = [s for s in m.get("slides", []) if (CACHE / "images" / s["file"]).exists()]
-        old, old_index = self.slides, self.index
-        cur = old[old_index] if 0 <= old_index < len(old) else None
-        self.slides = new
-        if cur is None or not new:
-            self.index = -1
-            return "next"
-        files = [s["file"] for s in new]
-        if cur["file"] in files:
-            self.index = files.index(cur["file"])
-            return "none"
-        labels = [s.get("label") for s in new]
-        if cur.get("label") and cur["label"] in labels:
-            self.index = labels.index(cur["label"])
-            return "redraw"
-        self.index = min(old_index, len(new)) - 1   # 消えたページの位置から続ける
-        return "next"
-
     def _draw(self, i) -> bool:
-        s = self.slides[i]
-        pix = QPixmap(str(CACHE / "images" / s["file"]))
+        pix = QPixmap(str(CACHE / "images" / self.slides[i]["file"]))
         if pix.isNull():
             return False
         dpr = self.devicePixelRatioF()
@@ -231,20 +258,73 @@ class SignageWindow(QWidget):
         return True
 
     def next_slide(self, step=1):
-        if self.reload_pending:
-            self._reload()
-        if not self.slides:
-            self.label.setPixmap(QPixmap())
-            self.label.setText("表示するコンテンツがありません")
-            self.timer.start(10_000)
-            return
         for _ in range(len(self.slides)):
             self.index = (self.index + step) % len(self.slides)
             if self._draw(self.index):
                 self.timer.start(int(float(self.slides[self.index].get("duration", 10)) * 1000))
                 return
-            self.reload_pending = True
+        if not self.slides:
+            self.label.setPixmap(QPixmap())
+            self.label.setFont(QFont("Meiryo", max(10, min(28, self.width() // 40))))
+            self.label.setText("表示するコンテンツがありません")
         self.timer.start(10_000)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if 0 <= self.index < len(self.slides):
+            self._draw(self.index)
+
+
+class SignageWindow(QWidget):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.views, self.zones, self.gap = [], [], 0
+
+        pal = self.palette()
+        pal.setColor(QPalette.Window, QColor(cfg["background_color"]))
+        self.setPalette(pal)
+        self.setAutoFillBackground(True)
+        self.setCursor(Qt.BlankCursor)
+
+    def mark_updated(self):
+        """手元の manifest を読み直して、区画の配置と内容に反映する"""
+        state = load_json(CACHE / "manifest.json", {})
+        self.zones, self.gap = state_zones(state), int(state.get("gap", 0))
+        while len(self.views) > len(self.zones):
+            v = self.views.pop()
+            v.timer.stop()
+            v.hide()
+            v.deleteLater()
+        while len(self.views) < len(self.zones):
+            self.views.append(SlideView(self))
+        self._place()
+        for v, z in zip(self.views, self.zones):
+            v.update_slides(z.get("channel"),
+                            [s for s in z["slides"] if (CACHE / "images" / s["file"]).exists()])
+            v.show()
+
+    def _place(self):
+        """区画を % から実際の位置に直す。すき間は、画面の端ではない辺だけに半分ずつ付ける"""
+        g = self.gap / 2
+        for v, z in zip(self.views, self.zones):
+            left, top, right, bottom = z["x"], z["y"], z["x"] + z["w"], z["y"] + z["h"]
+            x0 = round(self.width() * left / 100 + (g if left > 0.01 else 0))
+            y0 = round(self.height() * top / 100 + (g if top > 0.01 else 0))
+            x1 = round(self.width() * right / 100 - (g if right < 99.99 else 0))
+            y1 = round(self.height() * bottom / 100 - (g if bottom < 99.99 else 0))
+            v.setGeometry(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place()
+
+    def next_slide(self, step=1):
+        if not self.views:
+            self.mark_updated()
+            return
+        for v in self.views:
+            v.next_slide(step)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Right:
