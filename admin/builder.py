@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -51,6 +52,9 @@ PDF_EXTS = {".pdf"}
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}
 ALL_EXTS = PPT_EXTS | PDF_EXTS | IMG_EXTS
 IGNORE_NAMES = {"thumbs.db", "desktop.ini"}
+
+# 画面や区画と縦横比が合わないときの合わせ方
+FITS = {"contain": "全体を表示（余白あり）", "cover": "はみ出す部分をカット", "stretch": "比率を変えて引き伸ばす"}
 
 log = logging.getLogger("builder")
 
@@ -150,8 +154,18 @@ def all_channels(data=None):
             chans.append({"id": cid, "name": d.name, "auto": True,
                           "width": int(root.get("width", 1920)), "height": int(root.get("height", 1080)),
                           "interval_sec": float(root.get("interval_sec", 10)),
-                          "sources": [{"type": "folder", "path": str(d)}]})
+                          "sources": [{"type": "folder", "path": str(d)}],
+                          **({"fit": root["fit"]} if root.get("fit") else {})})
+    # カット・引き伸ばしで使うチャンネルは、拡大してもぼやけないように大きめに変換する
+    filled = {z.get("channel") for sp in splits for z in sp.get("zones", []) if fit_of(z) != "contain"}
+    for c in chans:
+        if fit_of(c) != "contain" or c["id"] in filled:
+            c["fill"] = True
     return chans + splits
+
+
+def fit_of(d) -> str:
+    return d["fit"] if d.get("fit") in FITS else "contain"
 
 
 def clean_zones(zones):
@@ -164,7 +178,8 @@ def clean_zones(zones):
         except (KeyError, TypeError, ValueError):
             continue
         if w > 0 and h > 0:
-            out.append({"x": x, "y": y, "w": w, "h": h, "channel": z.get("channel") or ""})
+            out.append({"x": x, "y": y, "w": w, "h": h, "channel": z.get("channel") or "",
+                        "fit": fit_of(z)})
     return out
 
 
@@ -210,13 +225,19 @@ class BuildLock:
 # --------------------------------------------------------------------------
 # 変換
 # --------------------------------------------------------------------------
-def pdf_to_pngs(src: Path, out_dir: Path, w: int, h: int) -> int:
-    """PDF / 画像ファイル → ページごとの PNG（画面に収まるサイズ）"""
+def render_zoom(sw, sh, w, h, fill) -> float:
+    """画面に収まる倍率。fill のときは画面を覆う倍率（極端に細長いものは3倍まで）"""
+    a, b = sorted((w / sw, h / sh))
+    return min(b, a * 3) if fill else a
+
+
+def pdf_to_pngs(src: Path, out_dir: Path, w: int, h: int, fill=False) -> int:
+    """PDF / 画像ファイル → ページごとの PNG"""
     import pymupdf
     with pymupdf.open(src) as doc:
         for i, page in enumerate(doc, start=1):
             r = page.rect
-            zoom = min(w / r.width, h / r.height)
+            zoom = render_zoom(r.width, r.height, w, h, fill)
             pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
             pix.save(out_dir / f"p{i:04d}.png")
         return doc.page_count
@@ -241,17 +262,17 @@ class PptConverter:
         self.mode = mode
         self.app = None
 
-    def convert(self, src: Path, out_dir: Path, w: int, h: int) -> int:
+    def convert(self, src: Path, out_dir: Path, w: int, h: int, fill=False) -> int:
         if os.name == "nt" and self.mode in ("auto", "powerpoint"):
             try:
-                return self._powerpoint(src, out_dir, w, h)
+                return self._powerpoint(src, out_dir, w, h, fill)
             except Exception as e:
                 if self.mode == "powerpoint":
                     raise
                 log.warning("PowerPoint で変換できないため LibreOffice を使います: %s", e)
-        return self._libreoffice(src, out_dir, w, h)
+        return self._libreoffice(src, out_dir, w, h, fill)
 
-    def _powerpoint(self, src, out_dir, w, h):
+    def _powerpoint(self, src, out_dir, w, h, fill):
         import pythoncom
         import win32com.client
         if self.app is None:
@@ -261,7 +282,7 @@ class PptConverter:
                                            Untitled=False, WithWindow=False)
         try:
             sw, sh = pres.PageSetup.SlideWidth, pres.PageSetup.SlideHeight
-            zoom = min(w / sw, h / sh)
+            zoom = render_zoom(sw, sh, w, h, fill)
             ow, oh = int(round(sw * zoom)), int(round(sh * zoom))
             n = 0
             for slide in pres.Slides:
@@ -273,7 +294,7 @@ class PptConverter:
         finally:
             pres.Close()
 
-    def _libreoffice(self, src, out_dir, w, h):
+    def _libreoffice(self, src, out_dir, w, h, fill):
         soffice = find_soffice()
         if not soffice:
             raise RuntimeError("PowerPoint も LibreOffice も使えません")
@@ -285,7 +306,7 @@ class PptConverter:
             pdf = Path(td) / (src.stem + ".pdf")
             if not pdf.exists():
                 raise RuntimeError("LibreOffice の変換に失敗しました")
-            return pdf_to_pngs(pdf, out_dir, w, h)
+            return pdf_to_pngs(pdf, out_dir, w, h, fill)
 
     def close(self):
         if self.app is not None:
@@ -306,9 +327,9 @@ class RenderCache:
         self.used = set()
         root.mkdir(parents=True, exist_ok=True)
 
-    def get(self, src: Path, w: int, h: int):
+    def get(self, src: Path, w: int, h: int, fill=False):
         st = src.stat()
-        key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}|{w}x{h}"
+        key = hashlib.sha1(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}|{w}x{h}{'|fill' if fill else ''}"
                            .encode("utf-8")).hexdigest()[:20]
         out = self.root / key
         self.used.add(key)
@@ -319,9 +340,9 @@ class RenderCache:
             work.mkdir()
             try:
                 if src.suffix.lower() in PPT_EXTS:
-                    n = self.ppt.convert(src, work, w, h)
+                    n = self.ppt.convert(src, work, w, h, fill)
                 else:
-                    n = pdf_to_pngs(src, work, w, h)
+                    n = pdf_to_pngs(src, work, w, h, fill)
                 (work / ".done").write_text(str(n))
                 shutil.rmtree(out, ignore_errors=True)
                 os.replace(work, out)
@@ -339,6 +360,86 @@ class RenderCache:
 # --------------------------------------------------------------------------
 # Power BI
 # --------------------------------------------------------------------------
+def with_page(url: str, name: str) -> str:
+    """レポートの URL の pageName を差し替える"""
+    u = urllib.parse.urlsplit(url)
+    q = [x for x in u.query.split("&") if x and not x.lower().startswith("pagename=")]
+    return urllib.parse.urlunsplit(u._replace(query="&".join(q + ["pageName=" + urllib.parse.quote(name, safe="")])))
+
+
+def watch_json(page) -> list:
+    """ページが受け取る JSON の応答を集める（中身は後で読む）"""
+    seen = []
+
+    def on_response(r):
+        if "json" in (r.headers.get("content-type") or ""):
+            seen.append(r)
+    page.on("response", on_response)
+    return seen
+
+
+def pages_from_responses(seen) -> list:
+    """レポートの構成情報を探してシート一覧にする。調べ終えた応答は seen から取り除く"""
+    while seen:
+        r = seen.pop(0)
+        if "explor" not in r.url.lower():       # 例: .../modelsAndExploration
+            continue
+        try:
+            pages = find_sections(r.json())
+        except Exception:
+            continue
+        if pages:
+            return pages
+    return []
+
+
+def find_sections(obj) -> list:
+    """JSON の中から "sections": [{"name", "displayName"}, ...] を探す"""
+    if isinstance(obj, list):
+        children = obj
+    elif isinstance(obj, dict):
+        secs = obj.get("sections")
+        if (isinstance(secs, list) and secs
+                and all(isinstance(x, dict) and x.get("name") and x.get("displayName") for x in secs)):
+            if all(isinstance(x.get("ordinal"), (int, float)) for x in secs):
+                secs = sorted(secs, key=lambda x: x["ordinal"])
+            return [{"name": x["name"], "title": x["displayName"], "hidden": _is_hidden(x)} for x in secs]
+        children = obj.values()
+    else:
+        return []
+    for c in children:
+        found = find_sections(c)
+        if found:
+            return found
+    return []
+
+
+def _is_hidden(sec) -> bool:
+    conf = sec.get("config")
+    if isinstance(conf, str):
+        try:
+            conf = json.loads(conf)
+        except ValueError:
+            conf = None
+    v = sec.get("visibility", conf.get("visibility") if isinstance(conf, dict) else None)
+    return v in (1, "1", "HiddenInViewMode")
+
+
+def list_report_pages(url: str) -> list:
+    """GUI 用：レポートのシート一覧を取得する"""
+    setup_logging()
+    settings = load_settings()
+    cache_root = Path(settings["cache_dir"])
+    with BuildLock(cache_root / "build.lock"):       # ブラウザーのプロファイルは同時に1つしか開けない
+        pbi = PowerBICapture(settings, cache_root)
+        try:
+            pages = pbi.list_pages(url)
+        finally:
+            pbi.close()
+    log.info("シート一覧を取得しました（%d シート）", len(pages))
+    return pages
+
+
 class PowerBICapture:
     def __init__(self, settings, cache_dir: Path):
         self.s = settings
@@ -357,21 +458,79 @@ class PowerBICapture:
         return self._ctx
 
     def capture(self, src: dict, w: int, h: int):
-        """成功すれば新しい PNG、失敗したら前回成功分の PNG（無ければ None）を返す"""
-        url = src["url"]
-        last_good = self.cache_dir / (hashlib.sha1(f"{url}|{w}x{h}".encode()).hexdigest()[:20] + ".png")
+        """[(PNG, シート名), ...] を返す。取得できなかったシートは、前回の画像があればそれを使う。
+
+        src["pages_mode"]: "url"（URL のシートだけ・既定） / "all"（全シート） / "selected"（src["pages"] のシート）
+        """
+        mode, url = src.get("pages_mode", "url"), src["url"]
+        pages = [{"name": None, "title": ""}]
+        if mode == "all":
+            pages = self._all_pages(url) or pages
+        elif mode == "selected":
+            pages = src.get("pages", [])
+        out = []
+        for pg in pages:
+            png = self._capture_one(src, with_page(url, pg["name"]) if pg["name"] else url, pg, w, h)
+            if png:
+                out.append((png, pg.get("title") or pg["name"] or ""))
+        return out
+
+    def _all_pages(self, url):
+        """今のシート一覧（非表示は除く）。読み取れないときは前回の一覧"""
+        saved = self.cache_dir / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".pages.json")
         try:
-            ctx = self._context()
-            page = ctx.new_page()
+            pages = [p for p in self.list_pages(url) if not p["hidden"]]
+            save_json(saved, pages)
+            return pages
+        except Exception as e:
+            pages = load_json(saved, [])
+            log.error("  Power BI のシート一覧を取得できません（%s）: %s",
+                      "前回の一覧を使用" if pages else "URL のシートだけを取得", e)
+            return pages
+
+    def list_pages(self, url, timeout=60):
+        """レポートを開き、シートの一覧 [{"name", "title", "hidden"}, ...] を返す"""
+        page = self._context().new_page()
+        try:
+            seen = watch_json(page)
+            page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+            end = time.time() + timeout
+            while time.time() < end:
+                page.wait_for_timeout(500)
+                self._check_signed_in(page)
+                pages = pages_from_responses(seen)
+                if pages:
+                    return pages
+            raise RuntimeError("シートの情報を読み取れませんでした（サインインと URL を確認してください）")
+        finally:
+            page.close()
+
+    @staticmethod
+    def _check_signed_in(page):
+        if any(s in page.url for s in ("login.microsoftonline.com", "login.live.com")):
+            raise RuntimeError("Power BI のサインインが切れています（管理画面の「Power BI サインイン」から再サインイン）")
+
+    def _capture_one(self, src, url, pg, w, h):
+        """成功すれば新しい PNG、失敗したら前回成功分の PNG（無ければ None）を返す"""
+        last_good = self.cache_dir / (hashlib.sha1(f"{url}|{w}x{h}".encode()).hexdigest()[:20] + ".png")
+        label = " / ".join(t for t in (src.get("name") or src["url"], pg.get("title")) if t)
+        try:
+            page = self._context().new_page()
             try:
+                seen = watch_json(page)
                 page.set_viewport_size({"width": w, "height": h})
                 page.goto(url, wait_until="domcontentloaded", timeout=120_000)
                 try:
                     page.wait_for_load_state("networkidle", timeout=60_000)
                 except Exception:
                     pass
-                if any(s in page.url for s in ("login.microsoftonline.com", "login.live.com")):
-                    raise RuntimeError("Power BI のサインインが切れています（管理画面の「Power BI サインイン」から再サインイン）")
+                self._check_signed_in(page)
+                if pg["name"]:
+                    # 無くなったシートを指定すると別のシートが開くため、一覧が読めたときは確かめる
+                    names = [p["name"] for p in pages_from_responses(seen)]
+                    if names and pg["name"] not in names:
+                        log.warning("  Power BI のシートが見つかりません（表示から外します）: %s", label)
+                        return None
                 if src.get("wait_selector"):
                     page.wait_for_selector(src["wait_selector"], timeout=120_000)
                 page.wait_for_timeout(int(float(src.get("wait_sec") or self.s["pbi_wait_sec"]) * 1000))
@@ -381,11 +540,11 @@ class PowerBICapture:
                 else:
                     page.screenshot(path=str(tmp))
                 os.replace(tmp, last_good)
-                log.info("  Power BI 取得: %s", src.get("name") or url)
+                log.info("  Power BI 取得: %s", label)
             finally:
                 page.close()
         except Exception as e:
-            log.error("  Power BI 取得失敗（前回の画像を使用）: %s", e)
+            log.error("  Power BI 取得失敗（前回の画像を使用）%s: %s", label, e)
         return last_good if last_good.exists() else None
 
     def close(self):
@@ -459,16 +618,15 @@ def build_channel(ch, settings, cache: RenderCache, pbi_factory):
             for f in list_folder_files(folder, float(settings["min_file_age_sec"])):
                 rel = f.relative_to(folder).as_posix()
                 try:
-                    pngs = cache.get(f, w, h)
+                    pngs = cache.get(f, w, h, ch.get("fill", False))
                 except Exception as e:
                     log.error("  変換失敗（スキップ）%s: %s", rel, e)
                     continue
                 for i, p in enumerate(pngs, 1):
                     slides.append((p, sec, f"{folder.name}/{rel} p{i}"))
         elif src["type"] == "powerbi":
-            png = pbi_factory().capture(src, w, h)
-            if png:
-                slides.append((png, sec, f"PowerBI: {src.get('name') or src['url']}"))
+            for png, title in pbi_factory().capture(src, w, h):
+                slides.append((png, sec, f"PowerBI: {src.get('name') or src['url']}" + (f" / {title}" if title else "")))
 
     publish_channel(Path(settings["nas_root"]), ch, slides)
 
@@ -508,7 +666,9 @@ def publish_channel(nas_root: Path, ch, slides):
             copy_atomic(png, target)
         entries.append({"file": name, "duration": sec, "label": label})
 
-    signature = hashlib.sha1(json.dumps(entries, ensure_ascii=False).encode()).hexdigest()
+    fit = fit_of(ch)
+    signature = hashlib.sha1((json.dumps(entries, ensure_ascii=False)
+                              + (fit if fit != "contain" else "")).encode()).hexdigest()
     cur_path, prev_path = dst / "manifest.json", dst / "manifest_prev.json"
     current = load_json(cur_path, {})
     if current.get("signature") == signature:
@@ -517,7 +677,7 @@ def publish_channel(nas_root: Path, ch, slides):
         if cur_path.exists():
             shutil.copyfile(cur_path, prev_path)
         save_json(cur_path, {
-            "channel": ch["id"], "name": ch.get("name", ""), "signature": signature,
+            "channel": ch["id"], "name": ch.get("name", ""), "signature": signature, "fit": fit,
             "published": time.strftime("%Y-%m-%d %H:%M:%S"), "slides": entries})
         log.info("  公開しました（%d 枚）", len(entries))
 

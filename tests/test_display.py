@@ -286,3 +286,51 @@ def test_split_does_not_switch_until_images_arrive(player_mod, split_nas):
     s = player_mod.Syncer(cfg_for(player_mod, split_nas), lambda: events.append("u"), lambda: None)
     s.sync_once()
     assert events == [] and not s.manifest.exists()
+
+
+@pytest.mark.parametrize("fit,expected", [("contain", (100, 200)), ("cover", (400, 200)), ("stretch", (400, 200))])
+def test_fit_modes(player_mod, tmp_path, fit, expected):
+    """縦長の画像（上半分が赤、下半分が青）を横長の画面に出す"""
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    img = QImage(200, 400, QImage.Format_RGB32)
+    img.fill(QColor("blue"))
+    p = QPainter(img)
+    p.fillRect(0, 0, 200, 100, QColor("red"))          # 上 1/4 だけ赤
+    p.end()
+    (player_mod.CACHE / "images").mkdir(parents=True)
+    img.save(str(player_mod.CACHE / "images" / "x.png"))
+    player_mod.save_json(player_mod.CACHE / "manifest.json", {
+        "channel": "c", "signature": "1", "fit": fit, "slides": [{"file": "x.png", "duration": 5}]})
+    w = player_mod.SignageWindow(dict(player_mod.DEFAULTS))
+    w.resize(400, 200)
+    w.next_slide()
+    pix = w.views[0].label.pixmap()
+    assert (pix.width(), pix.height()) == expected
+    top = pix.toImage().pixelColor(expected[0] // 2, 5).name()
+    assert top == ("#0000ff" if fit == "cover" else "#ff0000")   # カットでは上下が切れて赤が見えない
+    w.close()
+    app.processEvents()
+
+
+def test_fit_change_redraws_current_page(player_mod, split_nas, b):
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    cfg = cfg_for(player_mod, split_nas)
+    s = player_mod.Syncer(cfg, lambda: None, lambda: None)
+    s.sync_once()
+    w = player_mod.SignageWindow(cfg)
+    w.resize(1000, 500)
+    w.next_slide()
+    assert w.views[1].label.pixmap().height() < 500
+    d = json.loads(b.CHANNELS_PATH.read_text(encoding="utf-8"))
+    d["split_screens"][0]["zones"][1]["fit"] = "stretch"
+    b.save_json(b.CHANNELS_PATH, d)
+    b.build()
+    s.sync_once()
+    w.mark_updated()
+    assert (w.views[1].label.pixmap().width(), w.views[1].label.pixmap().height()) == (245, 500)
+    assert w.views[1].index == 0
+    w.close()
+    app.processEvents()

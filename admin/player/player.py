@@ -23,7 +23,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
@@ -136,10 +136,11 @@ class Syncer:
         try:
             if remote.get("type") == "split":
                 state = {"type": "split", "channel": ch, "gap": remote.get("gap", 0),
-                         "zones": [{**{k: z[k] for k in ("x", "y", "w", "h")}, **self._fetch(z["channel"], known)}
+                         "zones": [{**{k: z[k] for k in ("x", "y", "w", "h")}, "fit": z.get("fit", "contain"),
+                                    **self._fetch(z["channel"], known)}
                                    for z in remote.get("zones", [])]}
             else:
-                state = self._fetch(ch, known, remote)
+                state = {**self._fetch(ch, known, remote), "fit": remote.get("fit", "contain")}
         except OSError as e:
             log.warning("画像のコピーに失敗。次回に再試行します: %s", e)
             return   # 揃わないうちは切り替えない
@@ -195,13 +196,14 @@ def state_zones(state):
         zones = state.get("zones", [])
     else:
         zones = [{"channel": state.get("channel", ""), "signature": state.get("signature"),
-                  "slides": state.get("slides", [])}]
+                  "fit": state.get("fit", "contain"), "slides": state.get("slides", [])}]
     return [{"x": 0, "y": 0, "w": 100, "h": 100, **z} for z in zones]
 
 
 def state_key(state):
     return (state.get("type"), state.get("channel"), state.get("gap", 0),
-            [(z["x"], z["y"], z["w"], z["h"], z.get("channel"), z.get("signature")) for z in state_zones(state)])
+            [(z["x"], z["y"], z["w"], z["h"], z.get("channel"), z.get("signature"),
+              z.get("fit", "contain")) for z in state_zones(state)])
 
 
 # --------------------------------------------------------------------------
@@ -210,12 +212,15 @@ class Bridge(QObject):
     update_available = Signal()
 
 
+ASPECT = {"contain": Qt.KeepAspectRatio, "cover": Qt.KeepAspectRatioByExpanding, "stretch": Qt.IgnoreAspectRatio}
+
+
 class SlideView(QWidget):
     """1区画分の表示。区画ごとに独立して切り替わる"""
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.channel = None
+        self.channel, self.fit = None, "contain"
         self.slides, self.index = [], -1
         self.label = QLabel(alignment=Qt.AlignCenter)
         self.label.setStyleSheet("color:#888;")
@@ -227,8 +232,9 @@ class SlideView(QWidget):
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.next_slide)
 
-    def update_slides(self, channel, new):
+    def update_slides(self, channel, new, fit="contain"):
         """新しい内容が届いたらすぐ反映する"""
+        refit, self.fit = fit != self.fit, fit
         old, old_index = self.slides, self.index
         cur = old[old_index] if 0 <= old_index < len(old) and channel == self.channel else None
         self.channel, self.slides = channel, new
@@ -239,6 +245,8 @@ class SlideView(QWidget):
         labels = [s.get("label") for s in new]
         if cur["file"] in files:                 # 表示中のページに変更なし → そのまま
             self.index = files.index(cur["file"])
+            if refit:
+                self._draw(self.index)
         elif cur.get("label") and cur["label"] in labels:   # 中身が更新された → その場で描き替え
             self.index = labels.index(cur["label"])
             if not self._draw(self.index):
@@ -252,7 +260,11 @@ class SlideView(QWidget):
         if pix.isNull():
             return False
         dpr = self.devicePixelRatioF()
-        scaled = pix.scaled(self.size() * dpr, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        size = (self.size() * dpr).expandedTo(QSize(1, 1))
+        scaled = pix.scaled(size, ASPECT.get(self.fit, Qt.KeepAspectRatio), Qt.SmoothTransformation)
+        if self.fit == "cover":                  # 中央を残して、はみ出した分を切り落とす
+            scaled = scaled.copy((scaled.width() - size.width()) // 2, (scaled.height() - size.height()) // 2,
+                                 size.width(), size.height())
         scaled.setDevicePixelRatio(dpr)
         self.label.setPixmap(scaled)
         return True
@@ -301,7 +313,8 @@ class SignageWindow(QWidget):
         self._place()
         for v, z in zip(self.views, self.zones):
             v.update_slides(z.get("channel"),
-                            [s for s in z["slides"] if (CACHE / "images" / s["file"]).exists()])
+                            [s for s in z["slides"] if (CACHE / "images" / s["file"]).exists()],
+                            z.get("fit", "contain"))
             v.show()
 
     def _place(self):

@@ -107,6 +107,13 @@ def gui():
             except Exception as e:
                 builder.log.error("エラー: %s", e)
 
+    def fit_combo(value="contain"):
+        cb = QComboBox()
+        for k, text in builder.FITS.items():
+            cb.addItem(text, k)
+        cb.setCurrentIndex(max(0, cb.findData(value)))
+        return cb
+
     # ---------------------------------------------------------- 自動作成フォルダの編集
     class AutoRootDialog(QDialog):
         def __init__(self, parent, root):
@@ -129,6 +136,8 @@ def gui():
             form.addRow("親フォルダ", hbox(self.path, b))
             form.addRow("解像度", hbox(self.w, QLabel("×"), self.h, None))
             form.addRow("1枚の表示秒数", self.sec)
+            self.fit = fit_combo(root.get("fit"))
+            form.addRow("縦横比が合わないとき", self.fit)
             form.addRow("ID の接頭辞", self.prefix)
             bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
             bb.accepted.connect(self.accept)
@@ -142,7 +151,8 @@ def gui():
 
         def result_root(self):
             self.root.update(path=self.path.text().strip(), width=self.w.value(), height=self.h.value(),
-                             interval_sec=self.sec.value(), prefix=self.prefix.text().strip())
+                             interval_sec=self.sec.value(), prefix=self.prefix.text().strip(),
+                             fit=self.fit.currentData())
             if not self.root["prefix"]:
                 del self.root["prefix"]
             return self.root
@@ -175,13 +185,112 @@ def gui():
                 self.selector.setPlaceholderText("（任意）切り抜く要素の CSS セレクター")
                 form.addRow("名前", self.name)
                 form.addRow("URL", self.url)
+                self._add_sheet_rows(form, src)
                 form.addRow("描画待ち", self.wait)
                 form.addRow("切り抜き", self.selector)
             form.addRow("1枚の表示秒数", self.sec)
-            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-            bb.accepted.connect(self.accept)
-            bb.rejected.connect(self.reject)
-            form.addRow(bb)
+            self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            self.bb.accepted.connect(self._ok)
+            self.bb.rejected.connect(self.reject)
+            form.addRow(self.bb)
+
+        # ---- Power BI のシート選択
+        def _add_sheet_rows(self, form, src):
+            self.worker = None
+            self.sheet_mode = QComboBox()
+            for k, text in (("url", "URL で開くシートだけ"), ("all", "すべてのシート（増減も自動で反映）"),
+                            ("selected", "選んだシートだけ")):
+                self.sheet_mode.addItem(text, k)
+            self.sheet_mode.setCurrentIndex(max(0, self.sheet_mode.findData(src.get("pages_mode", "url"))))
+            self.sheets = QListWidget()
+            self.sheets.setDragDropMode(QAbstractItemView.InternalMove)
+            self.sheets.setMinimumHeight(140)
+            for pg in src.get("pages", []):
+                self._add_sheet(pg["name"], pg.get("title") or pg["name"], True)
+            self.b_fetch, self.b_manual = QPushButton("シート一覧を取得"), QPushButton("手動で追加")
+            self.b_fetch.clicked.connect(self._fetch_sheets)
+            self.b_manual.clicked.connect(self._manual_sheet)
+            self.sheet_msg = QLabel("チェックしたシートを上から順に表示します。ドラッグで並べ替えられます。")
+            self.sheet_msg.setWordWrap(True)
+            form.addRow("出力するシート", self.sheet_mode)
+            form.addRow("", self.sheets)
+            form.addRow("", self.sheet_msg)
+            form.addRow("", hbox(self.b_fetch, self.b_manual, None))
+            self.sheet_mode.currentIndexChanged.connect(self._sheet_mode_changed)
+            self._sheet_mode_changed()
+
+        def _sheet_mode_changed(self, *_):
+            on = self.sheet_mode.currentData() == "selected"
+            for w in (self.sheets, self.b_fetch, self.b_manual):
+                w.setEnabled(on)
+
+        def _add_sheet(self, name, title, checked):
+            item = QListWidgetItem(title)
+            item.setData(Qt.UserRole, name)
+            item.setToolTip(name)
+            item.setFlags((item.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            self.sheets.addItem(item)
+
+        def _checked_sheets(self):
+            items = [self.sheets.item(i) for i in range(self.sheets.count())]
+            return [{"name": it.data(Qt.UserRole), "title": it.text()} for it in items
+                    if it.checkState() == Qt.Checked]
+
+        def _fetch_sheets(self):
+            url = self.url.text().strip()
+            if not url:
+                self.sheet_msg.setText("先に URL を入力してください。")
+                return
+            result = []
+
+            def task():
+                try:
+                    result.extend(builder.list_report_pages(url))
+                except Exception as e:
+                    result.append(str(e))
+
+            def done():
+                self.worker = None
+                self.bb.setEnabled(True)
+                self._sheet_mode_changed()
+                if not result or isinstance(result[0], str):
+                    self.sheet_msg.setText(f"取得できませんでした: {result[0] if result else ''}\n"
+                                           "「手動で追加」でも指定できます。")
+                    return
+                chosen = [pg["name"] for pg in self._checked_sheets()]      # 選択と並び順は引き継ぐ
+                result.sort(key=lambda pg: chosen.index(pg["name"]) if pg["name"] in chosen else len(chosen))
+                self.sheets.clear()
+                for pg in result:
+                    self._add_sheet(pg["name"], pg["title"] + ("（非表示）" if pg["hidden"] else ""),
+                                    pg["name"] in chosen if chosen else not pg["hidden"])
+                self.sheet_msg.setText(f"{len(result)} シートを取得しました。表示するものにチェックを付けてください。")
+            self.sheet_msg.setText("取得しています…（1分ほどかかることがあります）")
+            self.bb.setEnabled(False)
+            self.b_fetch.setEnabled(False)
+            self.worker = Worker(task)
+            self.worker.finished.connect(done)
+            self.worker.start()
+
+        def _manual_sheet(self):
+            text, ok = QInputDialog.getText(
+                self, "シートを手動で追加", "Power BI でそのシートを開いたときのアドレス、またはその末尾の名前")
+            name = builder.urllib.parse.unquote(text.strip().split("?")[0].rstrip("/").split("/")[-1])
+            if ok and name:
+                title, ok = QInputDialog.getText(self, "シートを手動で追加", "一覧に出す名前", text=name)
+                if ok:
+                    self._add_sheet(name, title.strip() or name, True)
+
+        def reject(self):
+            if not getattr(self, "worker", None):       # 取得中は閉じない
+                super().reject()
+
+        def _ok(self):
+            if (self.src["type"] == "powerbi" and self.sheet_mode.currentData() == "selected"
+                    and not self._checked_sheets()):
+                self.sheet_msg.setText("表示するシートを1つ以上選んでください。")
+                return
+            self.accept()
 
         def _browse(self):
             d = QFileDialog.getExistingDirectory(self, "ソースフォルダを選択", self.path.text())
@@ -196,7 +305,8 @@ def gui():
             else:
                 s.update(name=self.name.text().strip(), url=self.url.text().strip(),
                          wait_sec=self.wait.value() or None,
-                         selector=self.selector.text().strip() or None)
+                         selector=self.selector.text().strip() or None,
+                         pages_mode=self.sheet_mode.currentData(), pages=self._checked_sheets())
             return s
 
     # ---------------------------------------------------------- Forguncy 接続
@@ -407,7 +517,7 @@ def gui():
         def __init__(self):
             super().__init__()
             self.screen = None
-            self.setMinimumSize(260, 180)
+            self.setMinimumSize(200, 150)
 
         def show_screen(self, screen):
             self.screen = screen
@@ -605,6 +715,9 @@ def gui():
             form.addRow("表示名", self.f_name)
             form.addRow("解像度", hbox(self.f_w, QLabel("×"), self.f_h, None))
             form.addRow("1枚の表示秒数", self.f_sec)
+            self.f_fit = fit_combo()
+            self.f_fit.activated.connect(self._commit)
+            form.addRow("縦横比が合わないとき", self.f_fit)
 
             btns = []
             for text, fn in (("フォルダ追加", self._add_folder), ("Power BI 追加", self._add_pbi),
@@ -648,6 +761,7 @@ def gui():
             self.f_w.setValue(int(self.cur.get("width", 1920)))
             self.f_h.setValue(int(self.cur.get("height", 1080)))
             self.f_sec.setValue(float(self.cur.get("interval_sec", 10)))
+            self.f_fit.setCurrentIndex(max(0, self.f_fit.findData(self.cur.get("fit"))))
             for wdg in (self.f_w, self.f_h, self.f_sec):
                 wdg.blockSignals(False)
             self._reload_sources()
@@ -656,7 +770,8 @@ def gui():
             if not self.cur:
                 return
             self.cur.update(name=self.f_name.text().strip(), width=self.f_w.value(),
-                            height=self.f_h.value(), interval_sec=self.f_sec.value())
+                            height=self.f_h.value(), interval_sec=self.f_sec.value(),
+                            fit=self.f_fit.currentData())
             row = self.ch_list.currentRow()
             self.ch_list.item(row).setText(f"{self.cur['name'] or self.cur['id']}  [{self.cur['id']}]")
             self.save()
@@ -708,7 +823,8 @@ def gui():
                 if s["type"] == "folder":
                     text = f"📁 {s['path']} {sec}"
                 else:
-                    text = f"📊 Power BI: {s.get('name') or s['url']} {sec}"
+                    sheets = {"all": "［全シート］", "selected": f"［{len(s.get('pages', []))}シート］"}
+                    text = f"📊 Power BI: {s.get('name') or s['url']} {sheets.get(s.get('pages_mode'), '')} {sec}"
                 self.src_list.addItem(QListWidgetItem(text))
             if select is not None:
                 self.src_list.setCurrentRow(select)
@@ -814,13 +930,13 @@ def gui():
             self.sp_tpl.activated.connect(self._apply_template)
             form.addLayout(hbox(QLabel("表示名"), self.sp_name, QLabel("プレビューの向き"), self.sp_dir,
                                 QLabel("区画のすき間"), self.sp_gap))
-            self.zone_tbl = QTableWidget(0, 5)
-            self.zone_tbl.setHorizontalHeaderLabels(["左 %", "上 %", "幅 %", "高さ %", "チャンネル"])
+            self.zone_tbl = QTableWidget(0, 6)
+            self.zone_tbl.setHorizontalHeaderLabels(["左 %", "上 %", "幅 %", "高さ %", "チャンネル", "縦横比が合わないとき"])
             self.zone_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             self.zone_tbl.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
             self.preview = SplitPreview()
             mid = QHBoxLayout()
-            mid.addWidget(self.zone_tbl, 3)
+            mid.addWidget(self.zone_tbl, 5)
             mid.addWidget(self.preview, 2)
             z_add, z_del = QPushButton("区画を追加"), QPushButton("区画を削除")
             z_add.clicked.connect(self._add_zone)
@@ -879,6 +995,10 @@ def gui():
                 cb.setCurrentIndex(cb.findText(ch) if ch else -1)
                 cb.currentIndexChanged.connect(self._commit_split)
                 self.zone_tbl.setCellWidget(r, 4, cb)
+                fit = fit_combo(z.get("fit"))
+                fit.currentIndexChanged.connect(self._commit_split)
+                self.zone_tbl.setCellWidget(r, 5, fit)
+            self.zone_tbl.resizeColumnsToContents()
             self._check_split()
 
         def _commit_split(self, *_):
@@ -889,7 +1009,8 @@ def gui():
                       portrait=self.sp_dir.currentIndex() == 1,
                       zones=[{**{k: round(self.zone_tbl.cellWidget(r, c).value(), 1)
                                  for c, k in enumerate(("x", "y", "w", "h"))},
-                              "channel": self.zone_tbl.cellWidget(r, 4).currentText()}
+                              "channel": self.zone_tbl.cellWidget(r, 4).currentText(),
+                              "fit": self.zone_tbl.cellWidget(r, 5).currentData()}
                              for r in range(self.zone_tbl.rowCount())])
             self.split_list.currentItem().setText(f"{sp['name'] or sp['id']}  [{sp['id']}]")
             self.save()
@@ -929,8 +1050,8 @@ def gui():
         def _apply_template(self, i):
             sp = self._cur_split()
             if sp and i > 0:       # 選択済みのチャンネルは、上の区画から順に引き継ぐ
-                chans = [z.get("channel", "") for z in sp["zones"]]
-                sp["zones"] = [dict(zip("xywh", z), channel=chans[n] if n < len(chans) else "")
+                old = [{k: z[k] for k in ("channel", "fit") if k in z} for z in sp["zones"]]
+                sp["zones"] = [{"channel": "", **dict(zip("xywh", z)), **(old[n] if n < len(old) else {})}
                                for n, z in enumerate(SPLIT_TEMPLATES[self.sp_tpl.itemText(i)])]
                 self.save()
                 self._reload_zones()

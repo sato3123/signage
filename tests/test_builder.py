@@ -135,6 +135,7 @@ def test_powerbi_failure_uses_last_good_image(b, tmp_path, monkeypatch):
     class FakePage:
         url = "https://app.powerbi.com/reportEmbed"
 
+        def on(self, *_): pass
         def set_viewport_size(self, *_): pass
         def goto(self, *a, **k): pass
         def wait_for_load_state(self, *a, **k): pass
@@ -320,3 +321,28 @@ def test_split_screen_id_conflict_is_ignored(b):
     chans = b.all_channels({"channels": [{"id": "x", "sources": []}],
                             "split_screens": [{"id": "x", "zones": []}]})
     assert len(chans) == 1 and chans[0].get("type") != "split"
+
+
+# ---------------------------------------------------------------- 縦横比の合わせ方
+def test_fit_is_published_and_renders_larger(b, tmp_path):
+    import pymupdf
+    make_png(tmp_path / "s" / "tall.png", 300, 600)
+    ch = {"id": "c", "width": 1000, "height": 500, "sources": [{"type": "folder", "path": str(tmp_path / "s")}]}
+
+    def size():
+        m = manifest(b, "c")
+        pix = pymupdf.Pixmap(str(b.NAS / "channels" / "c" / "images" / m["slides"][0]["file"]))
+        return m["fit"], pix.width, pix.height
+    set_channels(b, [ch])
+    b.build()
+    assert size() == ("contain", 250, 500)
+    set_channels(b, [{**ch, "fit": "cover"}])
+    b.build()
+    assert size() == ("cover", 750, 1500)          # 3倍までに抑える
+
+    # 分割画面の区画でカットする場合も、使われるチャンネルを大きめに変換する
+    b.save_json(b.CHANNELS_PATH, {"channels": [ch], "split_screens": [
+        {"id": "sp", "zones": [{"x": 0, "y": 0, "w": 100, "h": 100, "channel": "c", "fit": "cover"}]}]})
+    b.build()
+    assert size() == ("contain", 750, 1500)
+    assert manifest(b, "sp")["zones"][0]["fit"] == "cover"
