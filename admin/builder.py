@@ -590,7 +590,7 @@ def list_folder_files(folder: Path, min_age: float):
     files, now = [], time.time()
     for p in iter_source_files(folder):
         try:
-            if now - p.stat().st_mtime < min_age:
+            if min_age > 0 and now - p.stat().st_mtime < min_age:
                 log.info("  更新直後のため次回に回します: %s", p)
                 continue
         except OSError:
@@ -784,7 +784,7 @@ class Watcher:
             fp, newest = channel_fingerprint(ch)
             if not full_due and fp == self.last_fp.get(ch["id"]):
                 continue
-            if age_now - newest < min_age:
+            if min_age > 0 and age_now - newest < min_age:
                 continue          # 書き込み途中かもしれないので、落ち着いてから作り直す
             todo.append(ch["id"])
             fps[ch["id"]] = fp

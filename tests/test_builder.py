@@ -346,3 +346,12 @@ def test_fit_is_published_and_renders_larger(b, tmp_path):
     b.build()
     assert size() == ("contain", 750, 1500)
     assert manifest(b, "sp")["zones"][0]["fit"] == "cover"
+
+
+def test_zero_wait_accepts_file_with_slightly_future_time(b, tmp_path):
+    """待ち時間 0 秒なら、時計のずれで更新時刻が少し先でもすぐ取り込む"""
+    make_pdf(tmp_path / "s" / "a.pdf", 1)
+    t = time.time() + 5
+    os.utime(tmp_path / "s" / "a.pdf", (t, t))
+    assert len(b.list_folder_files(tmp_path / "s", 0)) == 1
+    assert b.list_folder_files(tmp_path / "s", 30) == []
