@@ -134,6 +134,8 @@ def test_powerbi_failure_uses_last_good_image(b, tmp_path, monkeypatch):
 
     class FakePage:
         url = "https://app.powerbi.com/reportEmbed"
+        viewport_size = {"width": 1920, "height": 1080}
+        frames = []
 
         def on(self, *_): pass
         def set_viewport_size(self, *_): pass

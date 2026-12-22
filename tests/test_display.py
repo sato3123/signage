@@ -334,3 +334,29 @@ def test_fit_change_redraws_current_page(player_mod, split_nas, b):
     assert w.views[1].index == 0
     w.close()
     app.processEvents()
+
+
+def test_stamp_position_and_refresh(player_mod):
+    from PySide6.QtWidgets import QApplication
+    from conftest import make_png
+    app = QApplication.instance() or QApplication([])
+    make_png(player_mod.CACHE / "images" / "x.png")
+    make_png(player_mod.CACHE / "images" / "y.png", gray=90)
+
+    def put(**kw):
+        player_mod.save_json(player_mod.CACHE / "manifest.json", {"channel": "c", "signature": "1", "slides": [
+            {"file": "x.png", "duration": 5, "label": "a", **kw}, {"file": "y.png", "duration": 5, "label": "b"}]})
+    put(stamp="取得 2026/12/22 10:43", stamp_pos="br")
+    w = player_mod.SignageWindow(dict(player_mod.DEFAULTS))
+    w.resize(960, 540)
+    w.next_slide()
+    st = w.views[0].stamp
+    assert not st.isHidden() and st.x() + st.width() == 956 and st.y() + st.height() == 536
+    assert st.height() < 40
+    put(stamp="取得 2026/12/22 11:13", stamp_pos="tl")      # 絵は同じで、日時だけ進んだ
+    w.mark_updated()
+    assert st.text().endswith("11:13") and (st.x(), st.y()) == (4, 4)
+    w.next_slide()                                            # 日時の無いスライドでは消える
+    assert st.isHidden()
+    w.close()
+    app.processEvents()

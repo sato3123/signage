@@ -229,6 +229,10 @@ class SlideView(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.label)
+        self.stamp = QLabel(self)                # 取得日時（画面の隅に小さく重ねる）
+        self.stamp.setStyleSheet("color: rgba(255,255,255,190); background: rgba(0,0,0,90);"
+                                 "border-radius: 3px; padding: 1px 5px;")
+        self.stamp.hide()
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.next_slide)
 
@@ -247,6 +251,7 @@ class SlideView(QWidget):
             self.index = files.index(cur["file"])
             if refit:
                 self._draw(self.index)
+            self._show_stamp(self.slides[self.index])
         elif cur.get("label") and cur["label"] in labels:   # 中身が更新された → その場で描き替え
             self.index = labels.index(cur["label"])
             if not self._draw(self.index):
@@ -267,7 +272,23 @@ class SlideView(QWidget):
                                  size.width(), size.height())
         scaled.setDevicePixelRatio(dpr)
         self.label.setPixmap(scaled)
+        self._show_stamp(self.slides[i])
         return True
+
+    def _show_stamp(self, slide):
+        text = slide.get("stamp")
+        self.stamp.setVisible(bool(text))
+        if not text:
+            return
+        font = QFont("Meiryo")
+        font.setPixelSize(max(10, min(26, round(self.height() * 0.016))))
+        self.stamp.setFont(font)
+        self.stamp.setText(text)
+        self.stamp.adjustSize()
+        m, pos = 4, slide.get("stamp_pos", "br")
+        self.stamp.move(m if "l" in pos else self.width() - self.stamp.width() - m,
+                        m if "t" in pos else self.height() - self.stamp.height() - m)
+        self.stamp.raise_()
 
     def next_slide(self, step=1):
         for _ in range(len(self.slides)):
@@ -276,6 +297,7 @@ class SlideView(QWidget):
                 self.timer.start(int(float(self.slides[self.index].get("duration", 10)) * 1000))
                 return
         if not self.slides:
+            self.stamp.hide()
             self.label.setPixmap(QPixmap())
             self.label.setFont(QFont("Meiryo", max(10, min(28, self.width() // 40))))
             self.label.setText("表示するコンテンツがありません")

@@ -182,12 +182,20 @@ def gui():
                 self.wait.setSpecialValueText("既定")
                 self.wait.setValue(int(src.get("wait_sec") or 0))
                 self.selector = QLineEdit(src.get("selector") or "")
-                self.selector.setPlaceholderText("（任意）切り抜く要素の CSS セレクター")
+                self.selector.setPlaceholderText("（任意）別の範囲を撮りたいときの CSS セレクター")
+                self.crop = QCheckBox("レポート部分だけを撮る（メニューやサイドバーなどを除く）")
+                self.crop.setChecked(src.get("crop", True))
+                self.stamp = QComboBox()
+                for k, text in builder.STAMPS.items():
+                    self.stamp.addItem(text, k)
+                self.stamp.setCurrentIndex(max(0, self.stamp.findData(src.get("stamp", "br"))))
                 form.addRow("名前", self.name)
                 form.addRow("URL", self.url)
                 self._add_sheet_rows(form, src)
                 form.addRow("描画待ち", self.wait)
-                form.addRow("切り抜き", self.selector)
+                form.addRow("撮る範囲", self.crop)
+                form.addRow("", self.selector)
+                form.addRow("取得日時の表示", self.stamp)
             form.addRow("1枚の表示秒数", self.sec)
             self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
             self.bb.accepted.connect(self._ok)
@@ -306,6 +314,7 @@ def gui():
                 s.update(name=self.name.text().strip(), url=self.url.text().strip(),
                          wait_sec=self.wait.value() or None,
                          selector=self.selector.text().strip() or None,
+                         crop=self.crop.isChecked(), stamp=self.stamp.currentData(),
                          pages_mode=self.sheet_mode.currentData(), pages=self._checked_sheets())
             return s
 

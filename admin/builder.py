@@ -18,6 +18,7 @@ NAS のレイアウト:
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -55,6 +56,9 @@ IGNORE_NAMES = {"thumbs.db", "desktop.ini"}
 
 # 画面や区画と縦横比が合わないときの合わせ方
 FITS = {"contain": "全体を表示（余白あり）", "cover": "はみ出す部分をカット", "stretch": "比率を変えて引き伸ばす"}
+
+# Power BI の取得日時を出す位置
+STAMPS = {"br": "右下", "bl": "左下", "tr": "右上", "tl": "左上", "none": "表示しない"}
 
 log = logging.getLogger("builder")
 
@@ -367,6 +371,53 @@ def with_page(url: str, name: str) -> str:
     return urllib.parse.urlunsplit(u._replace(query="&".join(q + ["pageName=" + urllib.parse.quote(name, safe="")])))
 
 
+def without_chrome(url: str) -> str:
+    """メニューやシートのタブ、フィルターの欄を隠す指定を URL に足す（すでに指定があればそのまま）"""
+    u = urllib.parse.urlsplit(url)
+    q = [x for x in u.query.split("&") if x]
+    have = {x.split("=")[0].lower() for x in q}
+    if u.path.lower().rstrip("/").endswith(("/reportembed", "/view")):
+        extra = ("navContentPaneEnabled=false", "filterPaneEnabled=false")
+    else:
+        extra = ("chromeless=1",)
+    q += [x for x in extra if x.split("=")[0].lower() not in have]
+    return urllib.parse.urlunsplit(u._replace(query="&".join(q)))
+
+
+def _visible_boxes(page, selector):
+    """埋め込まれた枠（iframe）の中も含めて、見えている要素の位置を大きい順に返す"""
+    boxes = []
+    for frame in page.frames:
+        try:
+            for el in frame.query_selector_all(selector):
+                box = el.bounding_box() if el.is_visible() else None
+                if box and box["width"] > 1 and box["height"] > 1:
+                    boxes.append((box["x"], box["y"], box["x"] + box["width"], box["y"] + box["height"]))
+        except Exception:       # 読み込み中に枠が入れ替わった場合など
+            continue
+    return sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+
+
+def report_area(page):
+    """レポート本体（シートの紙面）の範囲 (左, 上, 右, 下)。見つからなければ None"""
+    vp = page.viewport_size
+    clip = (0, 0, vp["width"], vp["height"])
+    for sel in (".canvasFlexBox", ".displayAreaViewport"):        # 紙面を収めている枠からはみ出す分は除く
+        boxes = _visible_boxes(page, sel)
+        if boxes:
+            clip = _overlap(clip, boxes[0])
+    for sel in (".displayArea", ".visualContainerHost"):
+        for box in _visible_boxes(page, sel)[:1]:
+            x0, y0, x1, y1 = _overlap(clip, box)
+            if x1 - x0 >= vp["width"] * 0.2 and y1 - y0 >= vp["height"] * 0.2:
+                return x0, y0, x1, y1
+    return None
+
+
+def _overlap(a, b):
+    return max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+
+
 def watch_json(page) -> list:
     """ページが受け取る JSON の応答を集める（中身は後で読む）"""
     seen = []
@@ -514,6 +565,9 @@ class PowerBICapture:
         """成功すれば新しい PNG、失敗したら前回成功分の PNG（無ければ None）を返す"""
         last_good = self.cache_dir / (hashlib.sha1(f"{url}|{w}x{h}".encode()).hexdigest()[:20] + ".png")
         label = " / ".join(t for t in (src.get("name") or src["url"], pg.get("title")) if t)
+        crop = src.get("crop", True) and not src.get("selector")
+        if crop:
+            url = without_chrome(url)
         try:
             page = self._context().new_page()
             try:
@@ -537,6 +591,8 @@ class PowerBICapture:
                 tmp = last_good.with_suffix(".new.png")
                 if src.get("selector"):
                     page.locator(src["selector"]).first.screenshot(path=str(tmp))
+                elif crop:
+                    self._shoot_report(page, tmp, w, h, last_good.with_suffix(".cropped"), label)
                 else:
                     page.screenshot(path=str(tmp))
                 os.replace(tmp, last_good)
@@ -546,6 +602,28 @@ class PowerBICapture:
         except Exception as e:
             log.error("  Power BI 取得失敗（前回の画像を使用）%s: %s", label, e)
         return last_good if last_good.exists() else None
+
+    @staticmethod
+    def _shoot_report(page, path, w, h, mark: Path, label):
+        """レポート本体だけを撮る"""
+        area = report_area(page)
+        if area is None:
+            if mark.exists():     # 前は撮れていた → サインインを求める画面などを出さず、前回の画像を使う
+                raise RuntimeError("レポート本体が表示されていません（サインイン切れや読み込みの遅れの可能性）")
+            log.warning("  レポート本体の範囲が分からないため、画面全体を撮ります: %s", label)
+            page.screenshot(path=str(path))
+            return
+        frames = _visible_boxes(page, ".canvasFlexBox")
+        if frames:                # 枠に取られている分だけ窓を広げ、本体を本来の大きさで撮る
+            x0, y0, x1, y1 = frames[0]
+            dw, dh = round(w - (x1 - x0)), round(h - (y1 - y0))
+            if 0 <= dw <= w and 0 <= dh <= h and dw + dh > 8:
+                page.set_viewport_size({"width": w + dw, "height": h + dh})
+                page.wait_for_timeout(3000)
+                area = report_area(page) or area
+        x0, y0, x1, y1 = math.ceil(area[0]), math.ceil(area[1]), math.floor(area[2]), math.floor(area[3])
+        page.screenshot(path=str(path), clip={"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})
+        mark.touch()
 
     def close(self):
         try:
@@ -603,7 +681,7 @@ def list_folder_files(folder: Path, min_age: float):
 def build_channel(ch, settings, cache: RenderCache, pbi_factory):
     w, h = int(ch.get("width", 1920)), int(ch.get("height", 1080))
     default_sec = float(ch.get("interval_sec", 10))
-    slides = []  # (png, 秒数, ラベル)
+    slides = []  # (png, 秒数, ラベル, 追加の情報)
     log.info("■ チャンネル %s（%s）%dx%d", ch["id"], ch.get("name", ""), w, h)
 
     for src in ch.get("sources", []):
@@ -623,10 +701,16 @@ def build_channel(ch, settings, cache: RenderCache, pbi_factory):
                     log.error("  変換失敗（スキップ）%s: %s", rel, e)
                     continue
                 for i, p in enumerate(pngs, 1):
-                    slides.append((p, sec, f"{folder.name}/{rel} p{i}"))
+                    slides.append((p, sec, f"{folder.name}/{rel} p{i}", {}))
         elif src["type"] == "powerbi":
             for png, title in pbi_factory().capture(src, w, h):
-                slides.append((png, sec, f"PowerBI: {src.get('name') or src['url']}" + (f" / {title}" if title else "")))
+                pos = src.get("stamp", "br")
+                extra = {}
+                if pos != "none":      # 画像の更新時刻＝取得した時刻。取得に失敗した間は、前回の時刻のまま
+                    taken = time.strftime("%Y/%m/%d %H:%M", time.localtime(png.stat().st_mtime))
+                    extra = {"stamp": f"取得 {taken}", "stamp_pos": pos}
+                slides.append((png, sec, f"PowerBI: {src.get('name') or src['url']}"
+                               + (f" / {title}" if title else ""), extra))
 
     publish_channel(Path(settings["nas_root"]), ch, slides)
 
@@ -659,12 +743,12 @@ def publish_channel(nas_root: Path, ch, slides):
     img_dir.mkdir(parents=True, exist_ok=True)
 
     entries = []
-    for png, sec, label in slides:
+    for png, sec, label, extra in slides:
         name = file_hash(png)[:24] + ".png"
         target = img_dir / name
         if not target.exists():
             copy_atomic(png, target)
-        entries.append({"file": name, "duration": sec, "label": label})
+        entries.append({"file": name, "duration": sec, "label": label, **extra})
 
     fit = fit_of(ch)
     signature = hashlib.sha1((json.dumps(entries, ensure_ascii=False)
