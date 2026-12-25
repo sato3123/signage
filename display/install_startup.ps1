@@ -14,4 +14,7 @@ if (Test-Path $exe) {
 }
 $lnk.WorkingDirectory = $here
 $lnk.Save()
+# One entry is enough: drop the one the player may have registered by itself
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Signage' -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $here 'autostart_off.txt') -ErrorAction SilentlyContinue
 Write-Host "Startup shortcut created: $(Join-Path $startup 'Signage.lnk') -> $($lnk.TargetPath)"

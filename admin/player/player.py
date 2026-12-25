@@ -371,6 +371,44 @@ class SignageWindow(QWidget):
             QApplication.exit(0)
 
 
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def single_instance(name: str) -> bool:
+    """Windows で同じものが二重に動くのを防ぐ。すでに動いていれば False"""
+    if os.name != "nt":
+        return True
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    single_instance.handle = kernel32.CreateMutexW(None, False, name)    # 終了するまで持ち続ける
+    return ctypes.get_last_error() != 183        # ERROR_ALREADY_EXISTS
+
+
+def ensure_autostart():
+    """サインイン時に自動で起動するよう登録する（exe 版のみ）。
+
+    install.bat で作ったスタートアップのショートカットがあれば、それに任せる。
+    uninstall_startup.ps1 で解除したとき（autostart_off.txt がある）は登録しない。
+    """
+    launcher = ROOT / "SignageLauncher.exe"
+    if os.name != "nt" or not launcher.exists():
+        return
+    import winreg
+    shortcut = Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs\Startup\Signage.lnk"
+    if (ROOT / "autostart_off.txt").exists() or shortcut.exists():
+        return
+    command = f'"{launcher}"'
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+        try:
+            if winreg.QueryValueEx(key, "Signage")[0] == command:
+                return
+        except FileNotFoundError:
+            pass
+        winreg.SetValueEx(key, "Signage", 0, winreg.REG_SZ, command)
+    log.info("自動起動に登録しました: %s", launcher)
+
+
 def main():
     cfg = dict(DEFAULTS)
     cfg.update(load_json(ROOT / "display.json", {}))
@@ -380,6 +418,13 @@ def main():
     log.addHandler(h)
     log.setLevel(logging.INFO)
     log.info("起動 version=%s host=%s", read_text(APP_DIR / "version.txt"), socket.gethostname())
+    if not single_instance("Local\\SignagePlayer"):
+        log.info("すでに表示中のため、あとから起動した方を終了します")
+        return 0
+    try:
+        ensure_autostart()
+    except OSError as e:
+        log.warning("自動起動に登録できません（表示は続けます）: %s", e)
 
     app = QApplication(sys.argv)
     screens = app.screens()

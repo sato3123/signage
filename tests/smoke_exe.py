@@ -11,6 +11,7 @@
 5. SignageAdmin --watch           : ソースにファイルを足すと、表示側まで自動で反映されるか
 6. SignageAdmin --forguncy-run    : 模擬 Forguncy にログインして PDF を取得し、表示側まで反映されるか
 7. 分割画面                        : 割り当てを分割画面に変えると、表示側が区画に分かれるか
+8. 自動起動（Windows のみ）         : 表示側と管理側が、サインイン時の自動起動に登録されるか
 """
 import json
 import os
@@ -58,6 +59,66 @@ def kill_tree(proc):
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     else:
         os.killpg(proc.pid, signal.SIGKILL)
+
+
+def ps(*args):
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", *args],
+                          capture_output=True, text=True, errors="replace", timeout=180)
+
+
+def run_value(name):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except FileNotFoundError:
+        return None
+
+
+def check_autostart(admin, display, plog, env, work):
+    launcher = str(display / "SignageLauncher.exe")
+    assert run_value("Signage") == f'"{launcher}"', run_value("Signage")
+
+    # 二重に起動しても、あとから起動した方が静かに終わる
+    r = subprocess.run([launcher], cwd=str(display), env=env, timeout=120)
+    assert r.returncode == 0 and "すでに表示中" in plog.read_text(encoding="utf-8")
+
+    # install.bat の処理：ショートカットだけになる。解除すると両方なくなる
+    lnk = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs\Startup\Signage.lnk"
+    r = ps("-File", str(display / "install_startup.ps1"))
+    assert r.returncode == 0 and lnk.exists() and run_value("Signage") is None, r.stdout + r.stderr
+    target = ps("-Command", f"(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}').TargetPath").stdout.strip()
+    assert os.path.samefile(target, launcher), target
+    ps("-File", str(display / "uninstall_startup.ps1"))
+    assert not lnk.exists() and (display / "autostart_off.txt").exists()
+
+    beat = work / "cache" / "watch_heartbeat.txt"
+
+    def beats():
+        beat.unlink(missing_ok=True)
+        end = time.time() + 90
+        while time.time() < end and not beat.exists():
+            time.sleep(1)
+        return beat.exists()
+
+    def stop():
+        subprocess.run(["taskkill", "/F", "/IM", "SignageAdmin.exe"], capture_output=True)
+        time.sleep(2)
+    try:
+        r = ps("-File", str(admin / "register_task.ps1"), "-RunKeyOnly")       # タスクが使えないPCの場合
+        print(r.stdout, r.stderr)
+        assert r.returncode == 0 and "--watch" in (run_value("SignageWatch") or "")
+        assert beats(), "watcher did not start (Run key)"
+        stop()
+        r = ps("-File", str(admin / "register_task.ps1"))
+        print(r.stdout, r.stderr)
+        assert r.returncode == 0
+        q = ps("-Command", "(Get-ScheduledTask -TaskName 'Signage Watch').Triggers[0].CimClass.CimClassName")
+        assert "MSFT_TaskLogonTrigger" in q.stdout and run_value("SignageWatch") is None, q.stdout + q.stderr
+        assert beats(), "watcher did not start (scheduled task)"
+    finally:
+        ps("-Command", "Unregister-ScheduledTask -TaskName 'Signage Watch' -Confirm:$false")
+        stop()
 
 
 def main():
@@ -169,6 +230,10 @@ def main():
         ok = wait_for(plog, "更新: 分割画面 split1 / 2 区画 / 計 9 枚", 120)
         print(plog.read_text(encoding="utf-8")[-600:])
         assert ok, "split screen was not reflected on the display"
+
+        if os.name == "nt":
+            print("8) automatic start", flush=True)
+            check_autostart(admin, display, plog, env, work)
     finally:
         kill_tree(proc)
     print("SMOKE TEST PASSED")

@@ -593,7 +593,11 @@ def gui():
             bl = QVBoxLayout(bottom)
             bl.setContentsMargins(0, 0, 0, 0)
             self.watch_label = QLabel()
-            bl.addLayout(hbox(*self.task_buttons[:4], None, self.watch_label))
+            self.btn_autostart = QPushButton("自動起動を登録して開始")
+            self.btn_autostart.clicked.connect(
+                lambda: self.run_task("自動起動の登録", builder.register_autostart))
+            bl.addLayout(hbox(*self.task_buttons[:4], None, self.watch_label, self.btn_autostart))
+            self.task_buttons.append(self.btn_autostart)
             bl.addWidget(self.log)
             split.addWidget(bottom)
             split.setSizes([520, 240])
@@ -609,11 +613,12 @@ def gui():
 
         def _update_watch_status(self):
             running, t = builder.watch_status()
+            self.btn_autostart.setVisible(not running)
             if running:
                 self.watch_label.setText(f"● 自動更新：動作中（最終確認 {time.strftime('%H:%M:%S', time.localtime(t))}）")
                 self.watch_label.setStyleSheet("color: green;")
             else:
-                self.watch_label.setText("● 自動更新：停止中（install.bat でタスクを登録してください）")
+                self.watch_label.setText("● 自動更新：停止中")
                 self.watch_label.setStyleSheet("color: #c00;")
 
         # ---------------- 自動作成
@@ -1411,6 +1416,7 @@ def gui():
             self.worker = None
             for b in self.task_buttons:
                 b.setEnabled(True)
+            QTimer.singleShot(3000, self._update_watch_status)
 
         def closeEvent(self, e):
             if self.worker:

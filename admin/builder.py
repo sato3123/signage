@@ -897,9 +897,35 @@ class Watcher:
             pass
 
 
+def single_instance(name: str) -> bool:
+    """Windows で同じものが二重に動くのを防ぐ。すでに動いていれば False"""
+    if os.name != "nt":
+        return True
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    single_instance.handle = kernel32.CreateMutexW(None, False, name)    # 終了するまで持ち続ける
+    return ctypes.get_last_error() != 183        # ERROR_ALREADY_EXISTS
+
+
+def register_autostart():
+    """自動更新（監視）を、サインイン時に自動で始まるよう登録し、すぐ開始する"""
+    if os.name != "nt":
+        raise RuntimeError("自動起動の登録は Windows でだけ使えます")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                        str(HERE / "register_task.ps1")],
+                       capture_output=True, text=True, errors="replace", timeout=120, creationflags=0x08000000)
+    if r.returncode != 0:
+        raise RuntimeError(f"自動起動を登録できません: {(r.stderr or r.stdout).strip()[:400]}")
+    log.info("自動起動を登録し、自動更新を開始しました")
+
+
 def watch():
-    """常駐して変更を監視する（ログオン時にタスクスケジューラから起動）"""
+    """常駐して変更を監視する（サインイン時に自動で起動）"""
     setup_logging()
+    if not single_instance("Local\\SignageWatch"):
+        log.info("監視はすでに動いています")
+        return
     log.info("監視を開始します")
     w = Watcher()
     while True:
