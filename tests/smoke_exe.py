@@ -122,7 +122,7 @@ def check_autostart(admin, display, plog, env, work):
 
 
 def main():
-    work = Path(tempfile.mkdtemp(prefix="signage_smoke_"))
+    work = Path(tempfile.mkdtemp(prefix="signage_smoke_")).resolve()   # 短縮名（RUNNER~1）を避ける
     admin, display, nas, src = work / "SignageAdmin", work / "SignageDisplay", work / "nas", work / "src"
     shutil.copytree(REL / "SignageAdmin", admin)
     shutil.copytree(REL / "SignageDisplay", display)
